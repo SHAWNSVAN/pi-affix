@@ -9,6 +9,14 @@
     "prompt"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SHAWNSVAN/pi-affix.git"
+  },
+  "homepage": "https://github.com/SHAWNSVAN/pi-affix#readme",
+  "bugs": {
+    "url": "https://github.com/SHAWNSVAN/pi-affix/issues"
+  },
   "type": "module",
   "pi": {
     "extensions": [
