@@ -7,8 +7,11 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
  * affix: append/prepend fixed text to each new user message.
  *
  * Safety contract (the whole point):
- * - Only new messages with role "user" are touched, once, at message_end.
- *   History, tool results, summaries and other sessions are never rewritten.
+ * - Interactive and RPC user input is transformed before Pi creates the user
+ *   message. History, tool results, summaries and extension control messages
+ *   are never rewritten.
+ * - Skill and prompt-template commands pass through unchanged because input
+ *   runs before Pi expands them.
  * - Fail-open: any error (missing/broken config, unreadable file) sends the
  *   message exactly as written. This extension can never block a send.
  * - Idempotent: a message already ending with the append text (or starting
@@ -137,11 +140,11 @@ export default function affix(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.on("message_end", (event, ctx) => {
+	pi.on("input", (event, ctx) => {
 		try {
+			if (event.source === "extension") return;
+			if (/^\/skill:|^\/template(?:\s|$)/.test(event.text)) return;
 			if (sessionState === "off") return;
-			const msg = event.message as { role?: string; content?: unknown };
-			if (msg.role !== "user") return;
 			const { config, append, prepend } = load();
 			if ((sessionState !== "on" && !config.enabled) || (!append && !prepend)) return;
 			if (!config.subagents && process.env.PI_SUBAGENT_CHILD === "1") return;
@@ -149,28 +152,8 @@ export default function affix(pi: ExtensionAPI) {
 				const id = `${ctx.model?.provider ?? ""}/${ctx.model?.id ?? ""}`.toLowerCase();
 				if (!config.models.some((m) => id.includes(m.toLowerCase()))) return;
 			}
-			if (typeof msg.content === "string") {
-				const out = affixText(msg.content, prepend, append);
-				if (out !== null) return { message: { ...msg, content: out } };
-				return;
-			}
-			if (Array.isArray(msg.content)) {
-				const blocks = msg.content as Array<{ type?: string; text?: string }>;
-				const first = blocks.findIndex((b) => b.type === "text" && typeof b.text === "string");
-				if (first === -1) return;
-				const joined = blocks
-					.filter((b) => b.type === "text")
-					.map((b) => b.text)
-					.join("\n");
-				if (affixText(joined, prepend, append) === null) return;
-				const next = blocks.map((b) => ({ ...b }));
-				if (prepend && !joined.startsWith(prepend)) next[first] = { ...next[first], text: `${prepend}\n\n${next[first].text}` };
-				if (append && !joined.endsWith(append)) {
-					const last = next.map((b, i) => (b.type === "text" ? i : -1)).filter((i) => i >= 0).pop() as number;
-					next[last] = { ...next[last], text: `${next[last].text}\n\n${append}` };
-				}
-				return { message: { ...msg, content: next } };
-			}
+			const out = affixText(event.text, prepend, append);
+			if (out !== null) return { action: "transform", text: out, images: event.images };
 		} catch {
 			// Fail-open: never block or corrupt a send.
 			return;

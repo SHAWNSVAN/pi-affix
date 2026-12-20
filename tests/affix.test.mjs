@@ -19,34 +19,39 @@ assert.equal(affixText("hi\n\nSUFFIX", "", "SUFFIX"), null);
 assert.equal(affixText("  ", "", "SUFFIX"), null);
 assert.equal(affixText("hi", "PRE", ""), "PRE\n\nhi");
 
-// Harness: capture the message_end handler.
+// Harness: capture the input handler.
 let handler;
 const pi = {
 	registerCommand() {},
-	on(name, fn) { if (name === "message_end") handler = fn; },
+	on(name, fn) { if (name === "input") handler = fn; },
 };
 affix(pi);
 const ctx = (id) => ({ model: { provider: "opencode-go", id }, ui: { notify() {} } });
 
 // Matching model: appended once.
-let r = handler({ message: { role: "user", content: "do it" } }, ctx("deepseek-v4.1-flash"));
-assert.equal(r.message.content, "do it\n\nSUFFIX");
+let r = handler({ text: "do it", source: "interactive" }, ctx("deepseek-v4.1-flash"));
+assert.deepEqual(r, { action: "transform", text: "do it\n\nSUFFIX", images: undefined });
 // Already suffixed: untouched (no stacking on retry/steer).
-r = handler({ message: { role: "user", content: "do it\n\nSUFFIX" } }, ctx("deepseek-v4.1-flash"));
+r = handler({ text: "do it\n\nSUFFIX", source: "interactive" }, ctx("deepseek-v4.1-flash"));
 assert.equal(r, undefined);
 // Other model: untouched.
-r = handler({ message: { role: "user", content: "do it" } }, ctx("glm-5.3"));
+r = handler({ text: "do it", source: "interactive" }, ctx("glm-5.3"));
 assert.equal(r, undefined);
-// Non-user roles: untouched.
-r = handler({ message: { role: "toolResult", content: "do it" } }, ctx("deepseek-v4.1-flash"));
+// Extension-generated control messages: untouched.
+r = handler({ text: "do it", source: "extension" }, ctx("deepseek-v4.1-flash"));
 assert.equal(r, undefined);
-// Block content: suffix lands in last text block, image block preserved.
-r = handler({ message: { role: "user", content: [{ type: "text", text: "look" }, { type: "image", data: "x" }] } }, ctx("deepseek-v4.1-flash"));
-assert.equal(r.message.content[0].text, "look\n\nSUFFIX");
-assert.equal(r.message.content[1].type, "image");
+// Skill and prompt-template commands: untouched because input runs before expansion.
+r = handler({ text: "/skill:review", source: "interactive" }, ctx("deepseek-v4.1-flash"));
+assert.equal(r, undefined);
+r = handler({ text: "/template review", source: "rpc" }, ctx("deepseek-v4.1-flash"));
+assert.equal(r, undefined);
+// Images pass through the input transform.
+r = handler({ text: "look", images: [{ type: "image", data: "x" }], source: "rpc" }, ctx("deepseek-v4.1-flash"));
+assert.equal(r.text, "look\n\nSUFFIX");
+assert.deepEqual(r.images, [{ type: "image", data: "x" }]);
 // Subagent child: skipped by default.
 process.env.PI_SUBAGENT_CHILD = "1";
-r = handler({ message: { role: "user", content: "do it" } }, ctx("deepseek-v4.1-flash"));
+r = handler({ text: "do it", source: "interactive" }, ctx("deepseek-v4.1-flash"));
 assert.equal(r, undefined);
 delete process.env.PI_SUBAGENT_CHILD;
 
@@ -58,9 +63,9 @@ affix({ registerCommand(_n, c) { cmdHandler = c.handler; }, on() {} });
 const notes = [];
 await cmdHandler("set append NEW SUFFIX", { ui: { notify: (m) => notes.push(m) } });
 assert.match(notes[0], /saved/);
-r = handler({ message: { role: "user", content: "go" } }, ctx("deepseek-v4.1-flash"));
-assert.equal(r.message.content, "go\n\nNEW SUFFIX");
+r = handler({ text: "go", source: "interactive" }, ctx("deepseek-v4.1-flash"));
+assert.equal(r.text, "go\n\nNEW SUFFIX");
 await cmdHandler("clear append", { ui: { notify: (m) => notes.push(m) } });
-r = handler({ message: { role: "user", content: "go" } }, ctx("deepseek-v4.1-flash"));
+r = handler({ text: "go", source: "interactive" }, ctx("deepseek-v4.1-flash"));
 assert.equal(r, undefined);
 console.log("affix set/clear tests: all pass");

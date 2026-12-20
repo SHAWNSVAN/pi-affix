@@ -16,7 +16,8 @@
 ```
 
 安全约定：
-- 只动新消息（role=user），拼一次；历史、工具结果、摘要、其他会话永不改。
+- 在输入阶段只处理 interactive/RPC 用户输入，拼一次；历史、工具结果、
+  摘要、skill/template 命令和 extension 内部消息永不改。
 - fail-open：配置缺失/损坏/文件读不到 → 原样发送，永不堵会话。
 - 幂等：已带前后缀的消息不重复拼（重试/steer 不叠加）。
 - 子代理（PI_SUBAGENT_CHILD=1）默认跳过，配置里 `"subagents": true` 才拼。Orca 派的独立 Pi 进程不带这个标记，按普通对话处理。
