@@ -1,5 +1,5 @@
 {
-  "name": "@shawn-svan/affix",
+  "name": "@shawn-svan/pi-affix",
   "version": "0.3.1",
   "description": "Append/prepend fixed text to each new user message. Fail-open, session-local switch, model filter.",
   "keywords": [

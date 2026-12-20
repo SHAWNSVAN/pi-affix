@@ -1,4 +1,4 @@
-# affix
+# pi-affix
 
 每条新 user message 自动加前缀/后缀。零依赖，fail-open。
 
