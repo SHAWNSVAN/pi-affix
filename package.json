@@ -1,0 +1,25 @@
+{
+  "name": "affix",
+  "version": "0.3.1",
+  "description": "Append/prepend fixed text to each new user message. Fail-open, session-local switch, model filter.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "prompt"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./extensions/affix.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types tests/affix.test.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.87.1"
+  },
+  "private": true
+}
