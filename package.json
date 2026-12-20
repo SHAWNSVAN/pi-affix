@@ -1,5 +1,5 @@
 {
-  "name": "affix",
+  "name": "@shawn-svan/affix",
   "version": "0.3.1",
   "description": "Append/prepend fixed text to each new user message. Fail-open, session-local switch, model filter.",
   "keywords": [
@@ -21,5 +21,7 @@
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=0.87.1"
   },
-  "private": true
+  "publishConfig": {
+    "access": "public"
+  }
 }
