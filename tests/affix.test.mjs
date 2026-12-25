@@ -1,23 +1,27 @@
 import assert from "node:assert";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // Point the extension at a temp agent dir before importing it.
 const dir = mkdtempSync(join(tmpdir(), "affix-test-"));
 process.env.PI_CODING_AGENT_DIR = dir;
-writeFileSync(join(dir, "affix-append.md"), "SUFFIX");
-writeFileSync(join(dir, "affix.json"), JSON.stringify({
+const writeConfig = (config) => writeFileSync(join(dir, "affix.json"), JSON.stringify(config));
+const writeText = (name, text) => writeFileSync(join(dir, name), text);
+
+writeText("affix-append.md", "SUFFIX");
+writeConfig({
 	enabled: true, appendFile: "affix-append.md", models: ["deepseek"], subagents: false,
-}));
+});
 
 const { default: affix, affixText } = await import("../extensions/affix.ts");
 
-// Pure function: idempotent, empty-safe.
+// Pure function: idempotent, empty-safe, newline-normalized.
 assert.equal(affixText("hi", "", "SUFFIX"), "hi\n\nSUFFIX");
 assert.equal(affixText("hi\n\nSUFFIX", "", "SUFFIX"), null);
 assert.equal(affixText("  ", "", "SUFFIX"), null);
 assert.equal(affixText("hi", "PRE", ""), "PRE\n\nhi");
+assert.equal(affixText("hi", "", "LINE1\r\nLINE2\rLINE3"), "hi\n\nLINE1\nLINE2\nLINE3");
 
 // Harness: capture the input handler.
 let handler;
@@ -26,7 +30,7 @@ const pi = {
 	on(name, fn) { if (name === "input") handler = fn; },
 };
 affix(pi);
-const ctx = (id) => ({ model: { provider: "opencode-go", id }, ui: { notify() {} } });
+const ctx = (id, provider = "opencode-go") => ({ model: { provider, id }, ui: { notify() {} } });
 
 // Matching model: appended once.
 let r = handler({ text: "do it", source: "interactive" }, ctx("deepseek-v4.1-flash"));
@@ -57,7 +61,94 @@ delete process.env.PI_SUBAGENT_CHILD;
 
 console.log("affix tests: all pass");
 
+// Deterministic text: CRLF->LF, same content stays byte-identical across mtime changes,
+// and content changes are observed even when mtime is preserved.
+writeConfig({ enabled: true, appendFile: "affix-append.md", models: [], subagents: false });
+writeText("affix-append.md", "LINE1\r\nLINE2\r\n");
+const first = handler({ text: "hi", source: "interactive" }, ctx("any"));
+assert.equal(first.text, "hi\n\nLINE1\nLINE2");
+const appendPath = join(dir, "affix-append.md");
+const originalStat = statSync(appendPath);
+const touched = new Date(originalStat.mtimeMs + 5000);
+utimesSync(appendPath, touched, touched);
+const touchedConfig = new Date(Date.now() + 5000);
+utimesSync(join(dir, "affix.json"), touchedConfig, touchedConfig);
+const second = handler({ text: "hi", source: "interactive" }, ctx("any"));
+assert.equal(second.text, first.text);
+writeText("affix-append.md", "CHANGED\r\n");
+utimesSync(appendPath, originalStat.atime, originalStat.mtime);
+const changed = handler({ text: "hi", source: "interactive" }, ctx("any"));
+assert.equal(changed.text, "hi\n\nCHANGED");
+console.log("affix determinism tests: all pass");
+
+// Route targeting: legacy defaults stay, rules override by dimensions or skip.
+writeText("base.md", "BASE");
+writeText("executor.md", "DISCIPLINE\r\nLINE2");
+writeText("codex.md", "CODEX");
+writeConfig({
+	enabled: true,
+	appendFile: "base.md",
+	models: ["deepseek"],
+	subagents: false,
+	rules: [
+		{
+			match: { provider: "magpie", routeGroup: "group", agent: "executor", model: "group/executor" },
+			appendFile: "executor.md",
+		},
+		{ match: { agent: ["coordinator"] }, skip: true },
+		{ match: { provider: "openai-codex" }, appendFile: "codex.md", prepend: "INLINE\r\nPRE" },
+		{ match: { routeGroup: "opencode-go" }, skip: true },
+	],
+});
+r = handler({ text: "go", source: "interactive" }, ctx("group/executor", "magpie"));
+assert.equal(r.text, "go\n\nDISCIPLINE\nLINE2");
+r = handler({ text: "go", source: "interactive" }, ctx("group/coordinator", "magpie"));
+assert.equal(r, undefined);
+r = handler({ text: "go", source: "interactive" }, ctx("deepseek-v4.1-flash", "deepseek"));
+assert.equal(r.text, "go\n\nBASE");
+r = handler({ text: "go", source: "interactive" }, ctx("opencode-go/glm-5.3-flash", "opencode-go"));
+assert.equal(r, undefined);
+r = handler({ text: "go", source: "interactive" }, ctx("codex-1", "openai-codex"));
+assert.equal(r.text, "INLINE\nPRE\n\ngo\n\nCODEX");
+r = handler({ text: "go", source: "interactive" }, ctx("group/executor", "other"));
+assert.equal(r, undefined);
+// Subagent skip still wins over a matching rule unless subagents is enabled.
+process.env.PI_SUBAGENT_CHILD = "1";
+r = handler({ text: "go", source: "interactive" }, ctx("group/executor", "magpie"));
+assert.equal(r, undefined);
+writeConfig({
+	enabled: true,
+	appendFile: "base.md",
+	models: ["deepseek"],
+	subagents: true,
+	rules: [{ match: { agent: "executor" }, appendFile: "executor.md" }],
+});
+r = handler({ text: "go", source: "interactive" }, ctx("group/executor", "magpie"));
+assert.equal(r.text, "go\n\nDISCIPLINE\nLINE2");
+delete process.env.PI_SUBAGENT_CHILD;
+console.log("affix route tests: all pass");
+
+// Malformed or empty match rules are ignored, never treated as wildcards.
+writeText("bad.md", "BAD");
+for (const rule of [
+	{ appendFile: "bad.md" },
+	{ match: { provider: 123 }, skip: true },
+	{ match: {}, appendFile: "bad.md" },
+]) {
+	writeConfig({ enabled: true, appendFile: "base.md", models: [], subagents: false, rules: [rule] });
+	r = handler({ text: "go", source: "interactive" }, ctx("group/executor", "magpie"));
+	assert.equal(r.text, "go\n\nBASE");
+}
+console.log("affix malformed rule tests: all pass");
+
+// Broken config fails open without blocking or corrupting the send.
+writeText("affix.json", "{ not json");
+r = handler({ text: "keep me", source: "interactive" }, ctx("group/executor", "magpie"));
+assert.equal(r, undefined);
+console.log("affix fail-open tests: all pass");
+
 // /affix set append persists globally and takes effect immediately.
+writeConfig({ enabled: true, appendFile: "affix-append.md", models: ["deepseek"], subagents: false });
 let cmdHandler;
 affix({ registerCommand(_n, c) { cmdHandler = c.handler; }, on() {} });
 const notes = [];

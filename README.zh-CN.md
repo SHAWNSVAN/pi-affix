@@ -12,7 +12,9 @@
 - **幂等。** 已以 prepend 文本开头或以 append 文本结尾的消息不会重复添加，重试和 steer 不会叠加。
 - **会话内开关。** `/affix on` 和 `/affix off` 只覆盖当前对话的全局 `enabled` 开关；模型过滤和子代理跳过规则仍然生效。
 - **模型过滤。** `models` 以不区分大小写的子串匹配 `provider/id`；空数组表示适用于所有模型。
+- **路由规则。** 可选 `rules` 按 `provider`、`model`、`routeGroup`、`agent` 匹配，可替换前缀/后缀内容或跳过匹配的路由。
 - **子代理控制。** 带 `PI_SUBAGENT_CHILD=1` 的子会话默认跳过，只有配置 `"subagents": true` 时才处理。Orca 派发的独立 Pi 进程不带该标记，按普通对话处理。
+- **注入逐字节稳定。** 每条消息都会重新读取文本文件，CRLF/CR 换行统一为 LF，输出不依赖 mtime 或过期缓存。同一配置与输入重复注入得到逐字节一致的附加文本。
 - **无副作用。** 扩展不发起网络请求、不启动进程，也不修改 system prompt、工具列表或缓存字段。每个前缀或后缀文件上限为 8 KiB。
 
 ## 安装
@@ -56,9 +58,9 @@ pi install .
 /affix preview                 查看当前前缀与后缀原文
 ```
 
-即使全局 `enabled` 为 `false`，`/affix on` 也会为当前对话启用；即使 `enabled` 为 `true`，`/affix off` 也会为当前对话关闭。两种覆盖都只在当前进程中生效，不会写入 `affix.json`。
+即使全局 `enabled` 为 `false`，`/affix on` 也会为当前对话启用；即使 `enabled` 为 `true`，`/affix off` 也会为当前对话关闭。两种覆盖都只在当前进程中生效，不会写入 `affix.json`。配置规则后，`/affix status` 与 `/affix preview` 会显示当前模型命中的规则与生效内容。
 
-保存文本会写入 agent 目录下配置的 `appendFile` 或 `prependFile`，未配置时分别使用 `affix-append.md` 与 `affix-prepend.md`。修改后立即生效，无需重新加载。
+保存文本会写入 agent 目录下配置的 `appendFile` 或 `prependFile`，未配置时分别使用 `affix-append.md` 与 `affix-prepend.md`。修改后立即生效，无需重新加载。`/affix set` 只写入顶层文件；命中规则时，规则中的 `append`/`prepend` 或 `appendFile`/`prependFile` 内容优先。
 
 ## 配置
 
@@ -70,7 +72,8 @@ pi install .
   "appendFile": "affix-append.md",
   "prependFile": "affix-prepend.md",
   "models": [],
-  "subagents": false
+  "subagents": false,
+  "rules": []
 }
 ```
 
@@ -78,7 +81,9 @@ pi install .
 - `appendFile` 与 `prependFile` 是相对 agent 目录的可选文件名，分别保存后缀与前缀文本。
 - `models` 是不区分大小写的子串数组，用于匹配 `provider/id`。空数组匹配所有模型；例如 `["deepseek"]` 只对 DeepSeek 模型生效。
 - `subagents` 默认 `false`。设为 `true` 时，也会处理带 `PI_SUBAGENT_CHILD=1` 的子会话。
-- 文本文件按修改时间重新读取；CRLF 换行会规范化为 LF，首尾空白会被去除。每个文件上限为 8 KiB，超过上限的文件会被忽略。
+- `rules` 是有序的路由规则数组，第一条匹配的规则生效。规则可用 `skip: true` 跳过注入，也可覆盖 `appendFile`、`prependFile` 或内联 `append`/`prepend` 文本；未写的内容字段继承顶层配置，空字符串表示清空该侧。规则命中时覆盖旧的 `models` 过滤；无规则命中时按原有顶层文件与 `models` 过滤生效。子代理跳过规则和 `enabled`/会话开关仍先于规则生效。
+- 规则匹配维度只取自 Pi `input` 钩子实际提供的字段：`ctx.model.provider` 与 `ctx.model.id`。Pi 没有独立的 agent 名称或路由组字段。`provider` 匹配 `ctx.model.provider`；`model` 匹配 `ctx.model.id`；`routeGroup` 是 `ctx.model.id` 第一个 `/` 之前的部分（无 `/` 时为空）；`agent` 是第一个 `/` 之后的部分（无 `/` 时为完整模型 id）。匹配值均为不区分大小写的子串，可写字符串或数组（数组任一命中）；同一条规则内的多个字段为 AND。例如 `{ "provider": "magpie", "agent": "executor" }` 命中 `magpie` 的 `group/executor`，而 `{ "agent": "coordinator" }` 配 `skip: true` 会让 coordinator 对话不注入。
+- 每条消息都会重新读取文本文件；CRLF 与 CR 换行规范化为 LF，首尾空白会被去除。文件 mtime 变化不会改变注入文本；即使 mtime 不变，内容变化也会立即生效。每个文件上限为 8 KiB，超过上限的文件会被忽略。
 - 配置缺失或无效、文本文件无法读取时采用 fail-open：消息原样发送。
 
 仓库提供 `affix.example.json` 与 `affix-append.example.md` 作为配置起点。
@@ -93,6 +98,7 @@ pi install .
 
 ```bash
 npm test
+npm run check
 ```
 
 测试使用临时 agent 目录，不会修改真实的 `~/.pi/agent` 配置。

@@ -24,7 +24,8 @@
     ]
   },
   "scripts": {
-    "test": "node --experimental-strip-types tests/affix.test.mjs"
+    "test": "node --experimental-strip-types tests/affix.test.mjs",
+    "check": "npm test"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=0.87.1"

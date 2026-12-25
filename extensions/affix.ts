@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -20,19 +20,41 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
  * - Subagent children (PI_SUBAGENT_CHILD=1) are skipped unless the config
  *   explicitly sets "subagents": true.
  * - No network, no processes, no system-prompt or tool changes.
+ * - Deterministic: text is read fresh, newlines normalized to LF, and no
+ *   mtime-based cache can return stale or differently-shaped content.
  *
  * Config: <agentDir>/affix.json  (agentDir = $PI_CODING_AGENT_DIR or ~/.pi/agent)
  * {
- *   "enabled": false,                // global master switch, default OFF; /affix on enables one conversation
- *   "appendFile": "affix-append.md", // relative to agentDir, optional
+ *   "enabled": false,
+ *   "appendFile": "affix-append.md",
  *   "prependFile": "affix-prepend.md",
- *   "models": ["deepseek"],          // substring match on provider/id; [] = all
- *   "subagents": false
+ *   "models": [],
+ *   "subagents": false,
+ *   "rules": [
+ *     { "match": { "provider": "magpie", "agent": "executor" }, "appendFile": "executor.md" },
+ *     { "match": { "agent": "coordinator" }, "skip": true }
+ *   ]
  * }
- * Text files are re-read when their mtime changes; cap 8 KiB each.
+ * Text files are re-read on every message; cap 8 KiB each.
  */
 
 const MAX_BYTES = 8 * 1024;
+
+interface RuleMatch {
+	provider?: string[];
+	model?: string[];
+	routeGroup?: string[];
+	agent?: string[];
+}
+
+interface Rule {
+	match: RuleMatch;
+	skip: boolean;
+	appendFile?: string;
+	prependFile?: string;
+	append?: string;
+	prepend?: string;
+}
 
 interface Config {
 	enabled: boolean;
@@ -40,52 +62,162 @@ interface Config {
 	prependFile?: string;
 	models: string[];
 	subagents: boolean;
+	rules: Rule[];
+}
+
+interface Route {
+	provider: string;
+	model: string;
+	routeGroup: string;
+	agent: string;
+}
+
+interface AffixContent {
+	append: string;
+	prepend: string;
 }
 
 function agentDir(): string {
 	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 }
 
-let cache: { key: string; config: Config; append: string; prepend: string } | undefined;
-
-function readCapped(path: string): string {
-	const st = statSync(path);
-	if (st.size > MAX_BYTES) return "";
-	return readFileSync(path, "utf8").replace(/\r\n/g, "\n").trim();
+function normalizeNewlines(value: string): string {
+	return value.replace(/\r\n?/g, "\n");
 }
 
-function load(): { config: Config; append: string; prepend: string } {
-	const dir = agentDir();
-	const cfgPath = join(dir, "affix.json");
-	const cfgStat = statSync(cfgPath);
-	const raw = JSON.parse(readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
-	const config: Config = {
-		enabled: raw.enabled === true,
+function normalizeText(value: string): string {
+	return normalizeNewlines(value).replace(/^\uFEFF/, "").trim();
+}
+
+function readCapped(path: string): string {
+	const raw = readFileSync(path, "utf8");
+	if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) return "";
+	return normalizeText(raw);
+}
+
+function patterns(value: unknown): string[] | undefined {
+	if (typeof value === "string") return value.length > 0 ? [value] : undefined;
+	if (!Array.isArray(value) || value.length === 0) return undefined;
+	if (!value.every((item): item is string => typeof item === "string" && item.length > 0)) return undefined;
+	return value;
+}
+
+function parseMatch(value: unknown): RuleMatch | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const raw = value as Record<string, unknown>;
+	const match: RuleMatch = {};
+	let fields = 0;
+	for (const [key, name, alias] of [
+		["provider", "provider", undefined],
+		["model", "model", undefined],
+		["routeGroup", "routeGroup", "route_group"],
+		["agent", "agent", undefined],
+	] as const) {
+		const hasName = Object.prototype.hasOwnProperty.call(raw, name);
+		const hasAlias = alias !== undefined && Object.prototype.hasOwnProperty.call(raw, alias);
+		if (!hasName && !hasAlias) continue;
+		const list = patterns(hasName ? raw[name] : raw[alias!]);
+		if (!list) return undefined;
+		match[key] = list;
+		fields += 1;
+	}
+	return fields > 0 ? match : undefined;
+}
+
+function parseRule(value: unknown): Rule | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const raw = value as Record<string, unknown>;
+	const match = parseMatch(raw.match);
+	if (!match) return undefined;
+	return {
+		match,
+		skip: raw.skip === true,
 		appendFile: typeof raw.appendFile === "string" ? raw.appendFile : undefined,
 		prependFile: typeof raw.prependFile === "string" ? raw.prependFile : undefined,
-		models: Array.isArray(raw.models) ? raw.models.filter((m): m is string => typeof m === "string") : [],
-		subagents: raw.subagents === true,
+		append: typeof raw.append === "string" ? raw.append : undefined,
+		prepend: typeof raw.prepend === "string" ? raw.prepend : undefined,
 	};
-	const parts: string[] = [String(cfgStat.mtimeMs)];
-	const read = (name?: string): string => {
-		if (!name || name.includes("..")) return "";
-		const p = join(dir, name);
-		parts.push(name, String(statSync(p).mtimeMs));
-		return readCapped(p);
+}
+
+function loadConfig(): Config {
+	const raw = JSON.parse(readFileSync(join(agentDir(), "affix.json"), "utf8")) as unknown;
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid affix config");
+	const record = raw as Record<string, unknown>;
+	return {
+		enabled: record.enabled === true,
+		appendFile: typeof record.appendFile === "string" ? record.appendFile : undefined,
+		prependFile: typeof record.prependFile === "string" ? record.prependFile : undefined,
+		models: Array.isArray(record.models)
+			? record.models.filter((model): model is string => typeof model === "string")
+			: [],
+		subagents: record.subagents === true,
+		rules: Array.isArray(record.rules)
+			? record.rules.map(parseRule).filter((rule): rule is Rule => rule !== undefined)
+			: [],
 	};
-	const append = read(config.appendFile);
-	const prepend = read(config.prependFile);
-	const key = parts.join("|");
-	if (cache?.key === key) return cache;
-	cache = { key, config, append, prepend };
-	return cache;
+}
+
+function routeFromModel(model: { provider?: string; id?: string } | undefined): Route {
+	const provider = typeof model?.provider === "string" ? model.provider : "";
+	const id = typeof model?.id === "string" ? model.id : "";
+	const slash = id.indexOf("/");
+	return {
+		provider,
+		model: id,
+		routeGroup: slash >= 0 ? id.slice(0, slash) : "",
+		agent: slash >= 0 ? id.slice(slash + 1) : id,
+	};
+}
+
+function matchesField(value: string, wanted: string[] | undefined): boolean {
+	if (!wanted) return true;
+	const lower = value.toLowerCase();
+	return wanted.some((pattern) => lower.includes(pattern.toLowerCase()));
+}
+
+function matchesRule(rule: Rule, route: Route): boolean {
+	return (
+		matchesField(route.provider, rule.match.provider) &&
+		matchesField(route.model, rule.match.model) &&
+		matchesField(route.routeGroup, rule.match.routeGroup) &&
+		matchesField(route.agent, rule.match.agent)
+	);
+}
+
+function selectRule(rules: Rule[], route: Route): Rule | undefined {
+	return rules.find((rule) => matchesRule(rule, route));
+}
+
+function matchesLegacyModels(models: string[], route: Route): boolean {
+	if (models.length === 0) return true;
+	const id = `${route.provider}/${route.model}`.toLowerCase();
+	return models.some((model) => id.includes(model.toLowerCase()));
+}
+
+function readAffixFile(dir: string, name: string | undefined): string {
+	if (!name || name.includes("..")) return "";
+	return readCapped(join(dir, name));
+}
+
+function resolveContent(dir: string, config: Config, rule: Rule | undefined): AffixContent {
+	const append =
+		rule?.append !== undefined
+			? normalizeText(rule.append)
+			: readAffixFile(dir, rule?.appendFile !== undefined ? rule.appendFile : config.appendFile);
+	const prepend =
+		rule?.prepend !== undefined
+			? normalizeText(rule.prepend)
+			: readAffixFile(dir, rule?.prependFile !== undefined ? rule.prependFile : config.prependFile);
+	return { append, prepend };
 }
 
 export function affixText(text: string, prepend: string, append: string): string | null {
 	if (!text.trim()) return null;
+	const pre = normalizeNewlines(prepend);
+	const suf = normalizeNewlines(append);
 	let out = text;
-	if (prepend && !out.startsWith(prepend)) out = `${prepend}\n\n${out}`;
-	if (append && !out.endsWith(append)) out = `${out}\n\n${append}`;
+	if (pre && !out.startsWith(pre)) out = `${pre}\n\n${out}`;
+	if (suf && !out.endsWith(suf)) out = `${out}\n\n${suf}`;
 	return out === text ? null : out;
 }
 
@@ -121,7 +253,6 @@ export default function affix(pi: ExtensionAPI) {
 					raw[fileKey] = fileName;
 					if (!Array.isArray(raw.models)) raw.models = [];
 					writeFileSync(join(dir, "affix.json"), JSON.stringify(raw, null, 2) + "\n");
-					cache = undefined;
 					ctx.ui.notify(text ? `affix ${part} saved (${text.length} chars); use /affix on in a conversation to enable it there` : `affix ${part} cleared`, "info");
 				} catch (e) {
 					ctx.ui.notify(`affix save failed: ${e instanceof Error ? e.message : e}`, "warning");
@@ -130,11 +261,20 @@ export default function affix(pi: ExtensionAPI) {
 			}
 			let detail = "";
 			try {
-				const { config, append, prepend } = load();
-				detail = `config enabled=${config.enabled} models=[${config.models.join(",") || "all"}] subagents=${config.subagents} prepend=${prepend.length}B append=${append.length}B`;
-				if (cmd === "preview") detail += `\n--- prepend ---\n${prepend}\n--- append ---\n${append}`;
+				const config = loadConfig();
+				const route = routeFromModel(ctx.model);
+				const rule = selectRule(config.rules, route);
+				if (rule?.skip) {
+					detail = `config enabled=${config.enabled} models=[${config.models.join(",") || "all"}] subagents=${config.subagents} rules=${config.rules.length} effective=skip(rule)`;
+				} else if (!rule && !matchesLegacyModels(config.models, route)) {
+					detail = `config enabled=${config.enabled} models=[${config.models.join(",") || "all"}] subagents=${config.subagents} rules=${config.rules.length} effective=skip(models)`;
+				} else {
+					const { append, prepend } = resolveContent(agentDir(), config, rule);
+					detail = `config enabled=${config.enabled} models=[${config.models.join(",") || "all"}] subagents=${config.subagents} rules=${config.rules.length} effective=rule:${rule ? "match" : "none"} prepend=${prepend.length}B append=${append.length}B`;
+					if (cmd === "preview") detail += `\n--- prepend ---\n${prepend}\n--- append ---\n${append}`;
+				}
 			} catch {
-				detail = "no readable affix.json (fail-open: nothing is added)";
+				detail = "no readable affix.json or affix text (fail-open: nothing is added)";
 			}
 			ctx.ui.notify(`affix session=${sessionState ?? "follow-config"}; ${detail}`, "info");
 		},
@@ -145,13 +285,15 @@ export default function affix(pi: ExtensionAPI) {
 			if (event.source === "extension") return;
 			if (/^\/skill:|^\/template(?:\s|$)/.test(event.text)) return;
 			if (sessionState === "off") return;
-			const { config, append, prepend } = load();
-			if ((sessionState !== "on" && !config.enabled) || (!append && !prepend)) return;
+			const config = loadConfig();
+			if (sessionState !== "on" && !config.enabled) return;
 			if (!config.subagents && process.env.PI_SUBAGENT_CHILD === "1") return;
-			if (config.models.length > 0) {
-				const id = `${ctx.model?.provider ?? ""}/${ctx.model?.id ?? ""}`.toLowerCase();
-				if (!config.models.some((m) => id.includes(m.toLowerCase()))) return;
-			}
+			const route = routeFromModel(ctx.model);
+			const rule = selectRule(config.rules, route);
+			if (rule?.skip) return;
+			if (!rule && !matchesLegacyModels(config.models, route)) return;
+			const { append, prepend } = resolveContent(agentDir(), config, rule);
+			if (!append && !prepend) return;
 			const out = affixText(event.text, prepend, append);
 			if (out !== null) return { action: "transform", text: out, images: event.images };
 		} catch {
