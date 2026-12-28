@@ -160,3 +160,54 @@ await cmdHandler("clear append", { ui: { notify: (m) => notes.push(m) } });
 r = handler({ text: "go", source: "interactive" }, ctx("deepseek-v4.1-flash"));
 assert.equal(r, undefined);
 console.log("affix set/clear tests: all pass");
+
+// Orca receipt notices pass through verbatim; no affix is added around them.
+writeText("notice-pre.md", "PRE");
+writeText("notice-append.md", "SUFFIX");
+const NOTICE_SINGLE =
+	"You have 1 orchestration message. Run `orca orchestration check --run run_a1b2c3d4e5f6 --terminal term_00000000-0000-4000-8000-000000000001`.";
+const NOTICE_MULTI =
+	"You have 2 orchestration messages. Run `orca orchestration check --run run_a1b2c3d4e5f6 --terminal term_00000000-0000-4000-8000-000000000001`.";
+const affixed = (text) => `PRE\n\n${text}\n\nSUFFIX`;
+const noticeConfig = (enabled) => writeConfig({
+	enabled, prependFile: "notice-pre.md", appendFile: "notice-append.md", models: [], subagents: false,
+});
+
+noticeConfig(true);
+assert.equal(handler({ text: NOTICE_SINGLE, source: "rpc" }, ctx("any")), undefined);
+assert.equal(handler({ text: NOTICE_MULTI, source: "interactive" }, ctx("any")), undefined);
+assert.equal(handler({ text: "hello", source: "interactive" }, ctx("any")).text, affixed("hello"));
+
+// Text that only resembles a notice, is wrapped, or lacks the complete structure remains ordinary text.
+const ordinaryCases = [
+	"You have 1 orchestration message. Please check your inbox.",
+	"You have 1 orchestration message. Run `orca orchestration check --terminal term_00000000-0000-4000-8000-000000000001`.",
+	"You have 1 orchestration message. Run `orca orchestration check --run run_a1b2c3d4e5f6 --terminal term_00000000-0000-4000-8000-000000000001` now.",
+	"FYI: You have 1 orchestration message. Run `orca orchestration check --run run_x --terminal term_x`.\n\nPlease act on it.",
+	`> ${NOTICE_SINGLE}`,
+	`\`\`\`text\n${NOTICE_SINGLE}\n\`\`\``,
+	"You have 2 orchestration message. Run `orca orchestration check --run run_a1b2c3d4e5f6 --terminal term_00000000-0000-4000-8000-000000000001`.",
+	"You have 1 orchestration messages. Run `orca orchestration check --run run_a1b2c3d4e5f6 --terminal term_00000000-0000-4000-8000-000000000001`.",
+];
+for (const text of ordinaryCases) {
+	assert.deepEqual(handler({ text, source: "interactive" }, ctx("any")), {
+		action: "transform",
+		text: affixed(text),
+		images: undefined,
+	});
+}
+
+// Disabled config and session-local /affix on still skip notices while affixing ordinary text.
+noticeConfig(false);
+assert.equal(handler({ text: NOTICE_SINGLE, source: "rpc" }, ctx("any")), undefined);
+assert.equal(handler({ text: "hello", source: "interactive" }, ctx("any")), undefined);
+let noticeHandler;
+let noticeCmdHandler;
+affix({
+	registerCommand(_n, c) { noticeCmdHandler = c.handler; },
+	on(name, fn) { if (name === "input") noticeHandler = fn; },
+});
+await noticeCmdHandler("on", { ui: { notify() {} } });
+assert.equal(noticeHandler({ text: "hello", source: "interactive" }, ctx("any")).text, affixed("hello"));
+assert.equal(noticeHandler({ text: NOTICE_MULTI, source: "rpc" }, ctx("any")), undefined);
+console.log("affix orca notice tests: all pass");

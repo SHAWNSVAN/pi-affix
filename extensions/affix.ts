@@ -211,6 +211,14 @@ function resolveContent(dir: string, config: Config, rule: Rule | undefined): Af
 	return { append, prepend };
 }
 
+const ORCA_RECEIPT_NOTICE =
+	/^You have ([1-9]\d*) orchestration (message|messages)\. Run `orca orchestration check --run [^\s`]+ --terminal [^\s`]+`\.$/;
+
+function isOrcaReceiptNotice(text: string): boolean {
+	const match = ORCA_RECEIPT_NOTICE.exec(text);
+	return match !== null && (match[1] === "1") === (match[2] === "message");
+}
+
 export function affixText(text: string, prepend: string, append: string): string | null {
 	if (!text.trim()) return null;
 	const pre = normalizeNewlines(prepend);
@@ -283,6 +291,7 @@ export default function affix(pi: ExtensionAPI) {
 	pi.on("input", (event, ctx) => {
 		try {
 			if (event.source === "extension") return;
+			if (isOrcaReceiptNotice(event.text)) return;
 			if (/^\/skill:|^\/template(?:\s|$)/.test(event.text)) return;
 			if (sessionState === "off") return;
 			const config = loadConfig();
