@@ -39,6 +39,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
  */
 
 const MAX_BYTES = 8 * 1024;
+export const AFFIX_PROVENANCE_CUSTOM_TYPE = "pi-affix-provenance";
+const AFFIX_PROVENANCE_VERSION = 1;
 
 interface RuleMatch {
 	provider?: string[];
@@ -75,6 +77,29 @@ interface Route {
 interface AffixContent {
 	append: string;
 	prepend: string;
+}
+
+interface AffixTransform {
+	text: string;
+	prepend?: string;
+	append?: string;
+}
+
+interface PendingAffixTransform {
+	text: string;
+	prepend?: string;
+	append?: string;
+}
+
+function messageContentText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const block of content) {
+		const b = block as { type?: string; text?: string };
+		if (b?.type === "text" && typeof b.text === "string") parts.push(b.text);
+	}
+	return parts.join("\n");
 }
 
 function agentDir(): string {
@@ -219,18 +244,36 @@ function isOrcaReceiptNotice(text: string): boolean {
 	return match !== null && (match[1] === "1") === (match[2] === "message");
 }
 
-export function affixText(text: string, prepend: string, append: string): string | null {
+export function affixTextDetailed(text: string, prepend: string, append: string): AffixTransform | null {
 	if (!text.trim()) return null;
 	const pre = normalizeNewlines(prepend);
 	const suf = normalizeNewlines(append);
 	let out = text;
-	if (pre && !out.startsWith(pre)) out = `${pre}\n\n${out}`;
-	if (suf && !out.endsWith(suf)) out = `${out}\n\n${suf}`;
-	return out === text ? null : out;
+	let insertedPrepend: string | undefined;
+	let insertedAppend: string | undefined;
+	if (pre && !out.startsWith(pre)) {
+		insertedPrepend = `${pre}\n\n`;
+		out = `${insertedPrepend}${out}`;
+	}
+	if (suf && !out.endsWith(suf)) {
+		insertedAppend = `\n\n${suf}`;
+		out = `${out}${insertedAppend}`;
+	}
+	if (out === text) return null;
+	return {
+		text: out,
+		...(insertedPrepend ? { prepend: insertedPrepend } : {}),
+		...(insertedAppend ? { append: insertedAppend } : {}),
+	};
+}
+
+export function affixText(text: string, prepend: string, append: string): string | null {
+	return affixTextDetailed(text, prepend, append)?.text ?? null;
 }
 
 export default function affix(pi: ExtensionAPI) {
 	let sessionState: "on" | "off" | undefined; // undefined = follow config (default off)
+	const pendingTransforms: PendingAffixTransform[] = [];
 
 	pi.registerCommand("affix", {
 		description: "Affix text for every conversation: /affix set append|prepend <text>, clear append|prepend, on|off|status|preview",
@@ -303,11 +346,36 @@ export default function affix(pi: ExtensionAPI) {
 			if (!rule && !matchesLegacyModels(config.models, route)) return;
 			const { append, prepend } = resolveContent(agentDir(), config, rule);
 			if (!append && !prepend) return;
-			const out = affixText(event.text, prepend, append);
-			if (out !== null) return { action: "transform", text: out, images: event.images };
+			const out = affixTextDetailed(event.text, prepend, append);
+			if (out !== null) {
+				if (typeof pi.appendEntry === "function") {
+					pendingTransforms.push(out);
+					if (pendingTransforms.length > 64) pendingTransforms.shift();
+				}
+				return { action: "transform", text: out.text, images: event.images };
+			}
 		} catch {
 			// Fail-open: never block or corrupt a send.
 			return;
+		}
+	});
+
+	pi.on("message_end", (event) => {
+		try {
+			const message = event.message as { role?: string; content?: unknown } | undefined;
+			if (message?.role !== "user") return;
+			const text = messageContentText(message.content);
+			const index = pendingTransforms.findIndex((pending) => pending.text === text);
+			if (index < 0) return;
+			const [pending] = pendingTransforms.splice(index, 1);
+			if (!pending || typeof pi.appendEntry !== "function") return;
+			pi.appendEntry(AFFIX_PROVENANCE_CUSTOM_TYPE, {
+				version: AFFIX_PROVENANCE_VERSION,
+				...(pending.prepend !== undefined ? { prepend: pending.prepend } : {}),
+				...(pending.append !== undefined ? { append: pending.append } : {}),
+			});
+		} catch {
+			// Fail-open: provenance recording must never block or alter a message.
 		}
 	});
 }

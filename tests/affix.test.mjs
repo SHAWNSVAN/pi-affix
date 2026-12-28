@@ -211,3 +211,130 @@ await noticeCmdHandler("on", { ui: { notify() {} } });
 assert.equal(noticeHandler({ text: "hello", source: "interactive" }, ctx("any")).text, affixed("hello"));
 assert.equal(noticeHandler({ text: NOTICE_MULTI, source: "rpc" }, ctx("any")), undefined);
 console.log("affix orca notice tests: all pass");
+
+// S3 provenance: record only fragments actually inserted on the message_end
+// of the exact transformed user message, via the Pi custom-entry API.
+const provenanceConfig = (extra) => writeConfig({ enabled: true, models: [], subagents: false, ...extra });
+const harness = () => {
+	const records = [];
+	let inputHandler;
+	let endHandler;
+	affix({
+		registerCommand() {},
+		on(name, fn) {
+			if (name === "input") inputHandler = fn;
+			if (name === "message_end") endHandler = fn;
+		},
+		appendEntry(customType, data) { records.push({ customType, data }); },
+	});
+	return {
+		records,
+		input: (event) => inputHandler(event, ctx("any")),
+		end: (text, images = []) => endHandler({
+			message: { role: "user", content: [{ type: "text", text }, ...images] },
+		}, ctx("any")),
+	};
+};
+
+writeText("pre.md", "PRE\r\nLINE");
+writeText("suf.md", "SUFFIX");
+// Positive prepend / append / both, with exact inserted fragments (including separators).
+provenanceConfig({ prependFile: "pre.md" });
+{
+	const h = harness();
+	const out = h.input({ text: "hello", source: "interactive" });
+	assert.deepEqual(out, { action: "transform", text: "PRE\nLINE\n\nhello", images: undefined });
+	h.end(out.text);
+	assert.deepEqual(h.records, [{
+		customType: "pi-affix-provenance",
+		data: { version: 1, prepend: "PRE\nLINE\n\n" },
+	}]);
+}
+provenanceConfig({ appendFile: "suf.md" });
+{
+	const h = harness();
+	const out = h.input({ text: "hello", source: "rpc" });
+	assert.deepEqual(out, { action: "transform", text: "hello\n\nSUFFIX", images: undefined });
+	h.end(out.text);
+	assert.deepEqual(h.records, [{
+		customType: "pi-affix-provenance",
+		data: { version: 1, append: "\n\nSUFFIX" },
+	}]);
+}
+provenanceConfig({ prependFile: "pre.md", appendFile: "suf.md" });
+{
+	const h = harness();
+	const out = h.input({ text: "hello", source: "interactive" });
+	assert.deepEqual(out, { action: "transform", text: "PRE\nLINE\n\nhello\n\nSUFFIX", images: undefined });
+	h.end(out.text);
+	assert.deepEqual(h.records, [{
+		customType: "pi-affix-provenance",
+		data: { version: 1, prepend: "PRE\nLINE\n\n", append: "\n\nSUFFIX" },
+	}]);
+}
+
+// Idempotence and no-op/disabled/fail-open/mismatched messages never create evidence.
+{
+	const h = harness();
+	// Already starts with PRE: only the suffix is inserted and recorded.
+	const first = h.input({ text: "PRE\nLINE\nhello", source: "interactive" });
+	assert.equal(first.text, "PRE\nLINE\nhello\n\nSUFFIX");
+	h.end(first.text);
+	assert.deepEqual(h.records, [{
+		customType: "pi-affix-provenance",
+		data: { version: 1, append: "\n\nSUFFIX" },
+	}]);
+	// Already has both: untouched and no evidence.
+	assert.equal(h.input({ text: "PRE\nLINE\nhello\n\nSUFFIX", source: "interactive" }), undefined);
+	h.end("PRE\nLINE\nhello\n\nSUFFIX");
+	// Unrelated user message does not consume pending evidence.
+	h.end("unrelated user text");
+	assert.equal(h.records.length, 1);
+	// Blank input is a no-op.
+	assert.equal(h.input({ text: "   ", source: "interactive" }), undefined);
+}
+{
+	const h = harness();
+	const notice = "You have 1 orchestration message. Run `orca orchestration check --run run_a1b2c3d4e5f6 --terminal term_00000000-0000-4000-8000-000000000001`.";
+	assert.equal(h.input({ text: notice, source: "rpc" }), undefined);
+	h.end(notice);
+	assert.deepEqual(h.records, [], "Orca notice stays skipped and unrecorded");
+}
+for (const broken of [true, false]) {
+	if (broken) writeText("affix.json", "{ not json");
+	else provenanceConfig({ enabled: false, prependFile: "pre.md", appendFile: "suf.md" });
+	const h = harness();
+	assert.equal(h.input({ text: "hello", source: "interactive" }), undefined);
+	h.end("hello");
+	assert.deepEqual(h.records, [], "disabled/broken config produces no evidence");
+}
+
+// Images pass through unchanged and evidence still records the inserted text.
+provenanceConfig({ prependFile: "pre.md", appendFile: "suf.md" });
+{
+	const h = harness();
+	const images = [{ type: "image", data: "abc", mimeType: "image/png" }];
+	const out = h.input({ text: "look", images, source: "interactive" });
+	assert.equal(out.text, "PRE\nLINE\n\nlook\n\nSUFFIX");
+	assert.equal(out.images, images, "image array identity preserved");
+	h.end(out.text, images);
+	assert.deepEqual(h.records, [{
+		customType: "pi-affix-provenance",
+		data: { version: 1, prepend: "PRE\nLINE\n\n", append: "\n\nSUFFIX" },
+	}]);
+}
+
+// Configuration replacement after input does not rewrite the already inserted provenance.
+{
+	const h = harness();
+	const out = h.input({ text: "hello", source: "interactive" });
+	writeText("pre.md", "NEWPRE");
+	writeText("suf.md", "NEWSUF");
+	provenanceConfig({ prependFile: "pre.md", appendFile: "suf.md" });
+	h.end(out.text);
+	assert.deepEqual(h.records, [{
+		customType: "pi-affix-provenance",
+		data: { version: 1, prepend: "PRE\nLINE\n\n", append: "\n\nSUFFIX" },
+	}]);
+}
+console.log("affix provenance tests: all pass");
