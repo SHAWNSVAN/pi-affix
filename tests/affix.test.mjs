@@ -181,7 +181,6 @@ assert.equal(handler({ text: "hello", source: "interactive" }, ctx("any")).text,
 // Text that only resembles a notice, is wrapped, or lacks the complete structure remains ordinary text.
 const ordinaryCases = [
 	"You have 1 orchestration message. Please check your inbox.",
-	"You have 1 orchestration message. Run `orca orchestration check --terminal term_00000000-0000-4000-8000-000000000001`.",
 	"You have 1 orchestration message. Run `orca orchestration check --run run_a1b2c3d4e5f6 --terminal term_00000000-0000-4000-8000-000000000001` now.",
 	"FYI: You have 1 orchestration message. Run `orca orchestration check --run run_x --terminal term_x`.\n\nPlease act on it.",
 	`> ${NOTICE_SINGLE}`,

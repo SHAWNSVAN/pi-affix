@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-一个零外部运行时依赖的 Pi 扩展，为每条新用户消息添加固定前缀或后缀。它采用 fail-open、幂等设计，默认关闭。
+一个零外部运行时依赖的 Pi 扩展：单一输入入口先缩短可核验的 Orca 派工前言，再为新用户消息添加固定前缀或后缀。它采用 fail-open、幂等设计，默认不添加前缀或后缀。
 
 ## 功能
 
@@ -15,6 +15,10 @@
 - **路由规则。** 可选 `rules` 按 `provider`、`model`、`routeGroup`、`agent` 匹配，可替换前缀/后缀内容或跳过匹配的路由。
 - **子代理控制。** 带 `PI_SUBAGENT_CHILD=1` 的子会话默认跳过，只有配置 `"subagents": true` 时才处理。Orca 派发的独立 Pi 进程不带该标记，按普通对话处理。
 - **注入逐字节稳定。** 每条消息都会重新读取文本文件，CRLF/CR 换行统一为 LF，输出不依赖 mtime 或过期缓存。同一配置与输入重复注入得到逐字节一致的附加文本。
+- **Orca 派工裁剪。** 通过终端/会话身份绑定、四个结构标题中至少三个整行出现以及首个 TASK 边界识别可核验的 Orca 派工；只把长前言替换为最小身份/命令模板，逐字节保留 TASK 正文与附件。无法识别、身份无效或非交互来源的派工原样放行。
+- **Orca 收据与正文引用。** 合法单行收据（orchestration 消息及 after-delivery/ack 形式）原样放行，不附加文字；同一句话出现在 TASK 正文中仍按正文保留，派工照常裁剪。
+- **独立开关。** `affix.json` 与 `/affix on|off` 只控制前缀/后缀添加；`orca-preamble.json` 只控制 Orca 派工裁剪。缺少该配置时默认启用裁剪，`"enabled": false` 或损坏的 JSON 只关闭裁剪，不影响 affix。
+- **凭据由事件绑定。** `pi-affix-provenance` 只记录本输入事件实际插入的片段；在本扩展的 `message_end` 处理前，遇到重复、中断或改写时不猜测归属。后置插件继续改写消息的限制见下文。
 - **无副作用。** 扩展不发起网络请求、不启动进程，也不修改 system prompt、工具列表或缓存字段。每个前缀或后缀文件上限为 8 KiB。
 
 ## 安装
@@ -86,6 +90,23 @@ pi install .
 - 每条消息都会重新读取文本文件；CRLF 与 CR 换行规范化为 LF，首尾空白会被去除。文件 mtime 变化不会改变注入文本；即使 mtime 不变，内容变化也会立即生效。每个文件上限为 8 KiB，超过上限的文件会被忽略。
 - 配置缺失或无效、文本文件无法读取时采用 fail-open：消息原样发送。
 
+Orca 派工裁剪使用独立的 `~/.pi/agent/orca-preamble.json` 或 `$PI_CODING_AGENT_DIR/orca-preamble.json`：
+
+```json
+{
+  "enabled": true,
+  "diagnosticFile": "orca-preamble-diag.jsonl"
+}
+```
+
+- 缺少 `orca-preamble.json` 时启用裁剪；`"enabled": false` 或 JSON 损坏只关闭裁剪。可选 `diagnosticFile` 为识别失败的疑似派工写入不含任务正文的原因/字节数诊断行。
+
+### 迁移与宿主边界
+
+- 安装本整合入口后应移除或停用旧的 `@shawn-svan/pi-preamble-slim`；旧插件已由这里的单一输入钩子替代。两者同时加载时旧插件是多余的；如果旧插件排在前面，它会对本入口已成功处理的结构化派工写入误导性的 `unknown_format` 诊断行。只保留一份 Orca 输入实现。
+- Pi 在所有 `message_end` 处理器结束后才持久化用户消息，且没有 finalize 钩子。凭据必须在本扩展的 `message_end` 内写入才能成为消息的父条目；若排在后面的插件在同一 `message_end` 阶段再次改写用户消息，父链上的旧凭据仍会保留，即使插入的 affix 字节已被改动或删除：最终文本不再满足记录片段边界时，当前消费者会按整条最终消息回退为 user 归属；若改写后最终文本仍恰好满足记录的边界（例如插入的 suffix 被删掉，但用户正文本身也以相同的 suffix 边界结尾），消费者可能把这段用户字面内容拆作 host 附加片段。具体结果取决于改写后的最终文本，本入口无法保证任意后置插件下的行为。
+- 所有会在 `message_end` 改写用户消息的插件都应排在本入口之前，确保凭据判定后没有后置插件再改动持久化文本；前置改写只会因精确 pending 匹配失败而不写凭据（覆盖损失，不会留下陈旧凭据）。不要与旧的 `@shawn-svan/pi-preamble-slim` 同时加载。当前默认安装把 `resident-slim` 放在 affix 之前，正常派工路径安全；它的 `/pi` docs 前缀改写也在本入口之前发生，因此该条消息没有凭据而不是陈旧凭据。这只是部署排序约束，插件本身无法检测后置改写或自行排序，Pi 也没有提供可覆盖任意插件集合的 finalize 钩子。
+
 仓库提供 `affix.example.json` 与 `affix-append.example.md` 作为配置起点。
 
 ## 上游与 fork 改动
@@ -101,7 +122,7 @@ npm test
 npm run check
 ```
 
-测试使用临时 agent 目录，不会修改真实的 `~/.pi/agent` 配置。
+测试使用临时 agent 目录，不会修改真实的 `~/.pi/agent` 配置。`tests/orca-unified.test.mjs` 只验证整合后的单一输入入口，覆盖结构标题、身份不匹配、附件、收据变体与正文引用、独立开关以及 fail-closed 凭据场景。`tests/orca-host-boundary.test.mjs` 在存在 Pi 安装时运行真实 Pi `ExtensionRunner`/`SessionManager` 链，覆盖正常持久化、前置用户消息改写和后置 `message_end` 删除场景。
 
 ## 许可证
 

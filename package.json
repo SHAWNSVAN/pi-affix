@@ -24,7 +24,7 @@
     ]
   },
   "scripts": {
-    "test": "node --experimental-strip-types tests/affix.test.mjs",
+    "test": "node --experimental-strip-types tests/affix.test.mjs && node --experimental-strip-types tests/orca-unified.test.mjs && node --experimental-strip-types tests/orca-host-boundary.test.mjs",
     "check": "npm test"
   },
   "peerDependencies": {
