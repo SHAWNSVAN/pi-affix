@@ -215,6 +215,8 @@ const provenance = (records) => records.filter((entry) => entry.customType === "
 	);
 	assert.equal(reopened.status, "stripped");
 	assert.equal(bodyOf(reopened.text), splitInput(fixtures.reopened).body);
+	const finish = sessionMinimal.split("\n").find((line) => line.startsWith("Finish once:"));
+	assert.ok(finish?.includes(`orca orchestration send --from orca_session_id:${SESSION_ID} --type worker_done --subject`));
 	console.log("unified orca recognition tests: all pass");
 }
 

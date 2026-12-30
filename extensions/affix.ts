@@ -111,7 +111,7 @@ const MINIMAL_PREAMBLE_BODY_LINES = [
 	"Blocked, coordinator acts: send --from {{TERM_ID}} --type escalation --subject 'Blocked: <reason>' --body '<details>' --task-id {{TASK_ID}} --dispatch-id {{DISPATCH_ID}}",
 	"Optional: task-update --from {{TERM_ID}} --note '<status>'",
 	"Reply asked only, no thanks/ack: reply --from {{TERM_ID}} --id <message_id> --body '<answer>'",
-	"Finish once: send --from {{TERM_ID}} --type worker_done --subject '<short status>' --body '<summary: did/found/left>' --task-id {{TASK_ID}} --dispatch-id {{DISPATCH_ID}} --outcome succeeded",
+	"Finish once: orca orchestration send --from {{TERM_ID}} --type worker_done --subject '<short status>' --body '<summary: did/found/left>' --task-id {{TASK_ID}} --dispatch-id {{DISPATCH_ID}} --outcome succeeded",
 	"--outcome failed only if cannot finish; poor results still succeeded, list them in --body; --files-modified/--report-path only real; follow printed recovery on send failure.",
 	"Quote --subject/--question/--note/--body; complex: --body-file/--note-file <path>, unchanged until sent.",
 	"worker_done ends turn idle: no work/sleep/poll/check; new work arrives as preamble+TASK.",
