@@ -137,8 +137,6 @@ export type OrcaReason =
 	| "not_orca"
 	| "wrong_source"
 	| "missing_task_body"
-	| "unknown_format"
-	| "identity_mismatch"
 	| "parse_error";
 
 export interface OrcaInputEvent {
@@ -151,8 +149,9 @@ export type OrcaRecognition =
 	| {
 			status: "matched";
 			text: string;
-			identity: OrcaIdentity;
+			identity: OrcaIdentity | null;
 			taskBody: string;
+			boundaryText: string;
 		}
 	| {
 			status: "pass_through";
@@ -183,6 +182,39 @@ export interface OrcaConfig {
 
 function isSuspectedOrca(text: string): boolean {
 	return text === START_LINE || text.startsWith(START_LINE + "\n");
+}
+
+function isOrcaDispatchText(text: string): boolean {
+	if (isSuspectedOrca(text)) return true;
+	const headings = new Set<string>();
+	for (const line of text.split("\n")) {
+		if (STRUCTURAL_HEADING_SET.has(line)) headings.add(line);
+	}
+	return headings.size >= 3;
+}
+
+function locateTaskBoundary(
+	text: string,
+): { taskBody: string; boundaryText: string } | null {
+	const separatorIndex = text.indexOf(TASK_SEPARATOR);
+	if (separatorIndex >= 0) {
+		return {
+			taskBody: text.slice(separatorIndex + TASK_SEPARATOR.length),
+			boundaryText: text.slice(separatorIndex),
+		};
+	}
+	let offset = 0;
+	while (offset <= text.length) {
+		const newline = text.indexOf("\n", offset);
+		const lineEnd = newline < 0 ? text.length : newline;
+		if (text.slice(offset, lineEnd) === "=== TASK ===") {
+			const bodyStart = newline < 0 ? text.length : newline + 1;
+			return { taskBody: text.slice(bodyStart), boundaryText: text.slice(offset) };
+		}
+		if (newline < 0) break;
+		offset = newline + 1;
+	}
+	return null;
 }
 
 function passThrough(
@@ -227,18 +259,9 @@ const STRUCTURAL_HEADINGS = [
 	"=== SUB-DISPATCH ===",
 	"=== TASK ===",
 ];
-const HEADING_ORDER = new Map(STRUCTURAL_HEADINGS.map((heading, index) => [heading, index]));
+const STRUCTURAL_HEADING_SET = new Set(STRUCTURAL_HEADINGS);
 const COORDINATOR_SESSION_PREFIX = "Your coordinator's Orca session ID is: orca_session_id:";
 const OWN_SESSION_PREFIX = "Your Orca session ID is: orca_session_id:";
-const TASK_LINE_PREFIX = "Your task ID is: ";
-const CONFIG_LINE_SUFFIX = ". If asked, quote these settings without guessing.";
-const SESSION_FROM_RE = /--from orca_session_id:([^\s`'\"]+)/g;
-const CONFIG_LINE_RE = /^Configured model=\S+(?: effort=\S+)?$/;
-
-function parseConfigLine(line: string): boolean {
-	if (!line.endsWith(CONFIG_LINE_SUFFIX)) return false;
-	return CONFIG_LINE_RE.test(line.slice(0, -CONFIG_LINE_SUFFIX.length));
-}
 
 function commandFlagValues(preamble: string, flag: string): string[] {
 	const pattern = new RegExp(`--${flag}\\s+([^\\s\x60'\"]+)`, "g");
@@ -254,142 +277,101 @@ function commandFlagValues(preamble: string, flag: string): string[] {
 	return values;
 }
 
-function parsePreamble(
+function singleCandidate(
+	values: string[],
+	pattern: RegExp,
+): { value: string | null; ok: boolean } {
+	if (values.length === 0) return { value: null, ok: true };
+	const first = values[0];
+	if (!pattern.test(first) || values.some((value) => value !== first)) {
+		return { value: null, ok: false };
+	}
+	return { value: first, ok: true };
+}
+
+function extractIdentity(
 	preamble: string,
 	handle: string | undefined,
 	sessionId: string | undefined,
-):
-	| { ok: true; identity: OrcaIdentity }
-	| { ok: false; reason: "unknown_format" | "identity_mismatch" } {
+): OrcaIdentity | null {
 	const lines = preamble.split("\n");
-	if (lines[0] !== START_LINE) return { ok: false, reason: "unknown_format" };
-	let cursor = 1;
+	const taskValues = [
+		...preamble.matchAll(/\btask_[A-Za-z0-9_]+/g),
+	].map((match) => match[0]).concat(commandFlagValues(preamble, "task-id"));
+	const dispatchValues = [...preamble.matchAll(/\bctx_[A-Za-z0-9_]+/g)]
+		.map((match) => match[0])
+		.concat(commandFlagValues(preamble, "dispatch-id"));
+	const terminalValues = [...preamble.matchAll(/\bterm_[A-Za-z0-9_-]+/g)].map(
+		(match) => match[0],
+	);
+	const sessionTokens = [
+		...preamble.matchAll(/orca_session_id:([^\s`'\"]+)/g),
+	].map((match) => match[1]);
+	const coordinatorLines: string[] = [];
+	const ownSessionLines: string[] = [];
 	let terminalCoordinator = false;
-	let coordinatorId: string | undefined;
-	const coordinatorLine = lines[cursor];
-	if (coordinatorLine === TERMINAL_COORDINATOR_LINE) {
-		terminalCoordinator = true;
-		cursor += 1;
-	} else if (coordinatorLine?.startsWith(COORDINATOR_SESSION_PREFIX)) {
-		const value = coordinatorLine.slice(COORDINATOR_SESSION_PREFIX.length);
-		if (!COORDINATOR_ID_RE.test(value)) return { ok: false, reason: "identity_mismatch" };
-		coordinatorId = value;
-		cursor += 1;
-	} else {
-		return { ok: false, reason: "unknown_format" };
-	}
-	const taskLine = lines[cursor];
-	if (!taskLine?.startsWith(TASK_LINE_PREFIX)) return { ok: false, reason: "unknown_format" };
-	const taskValue = taskLine.slice(TASK_LINE_PREFIX.length);
-	if (!TASK_ID_RE.test(taskValue)) return { ok: false, reason: "identity_mismatch" };
-	cursor += 1;
-	let session: string | undefined;
-	const sessionLine = lines[cursor];
-	if (sessionLine?.startsWith("Your Orca session ID is:")) {
-		if (!sessionLine.startsWith(OWN_SESSION_PREFIX)) return { ok: false, reason: "unknown_format" };
-		const value = sessionLine.slice(OWN_SESSION_PREFIX.length);
-		if (!COORDINATOR_ID_RE.test(value)) return { ok: false, reason: "identity_mismatch" };
-		session = value;
-		cursor += 1;
-	}
-	let hasConfig = false;
-	const configLine = lines[cursor];
-	if (configLine?.startsWith("Configured model=")) {
-		if (!parseConfigLine(configLine)) return { ok: false, reason: "unknown_format" };
-		hasConfig = true;
-		cursor += 1;
-	}
-	if (terminalCoordinator && !hasConfig) return { ok: false, reason: "unknown_format" };
-	if (lines[cursor] !== "") return { ok: false, reason: "unknown_format" };
-	const bodyLines = lines.slice(cursor + 1);
-	for (const line of bodyLines) {
-		if (
-			line.startsWith("Your task ID is:") ||
-			line.startsWith("Your coordinator") ||
-			line.startsWith("Your Orca session ID is:") ||
-			line.startsWith("Configured model=")
-		) {
-			return { ok: false, reason: "unknown_format" };
+	for (const line of lines) {
+		if (line === TERMINAL_COORDINATOR_LINE) {
+			terminalCoordinator = true;
+		} else if (line.startsWith(COORDINATOR_SESSION_PREFIX)) {
+			coordinatorLines.push(line.slice(COORDINATOR_SESSION_PREFIX.length));
+		} else if (line.startsWith(OWN_SESSION_PREFIX)) {
+			ownSessionLines.push(line.slice(OWN_SESSION_PREFIX.length));
 		}
-	}
-	const headingIndices: number[] = [];
-	const headings = new Set<string>(["=== TASK ==="]);
-	for (const line of bodyLines) {
-		const index = HEADING_ORDER.get(line);
-		if (index === undefined) continue;
-		headings.add(line);
-		headingIndices.push(index);
-	}
-	for (let i = 1; i < headingIndices.length; i++) {
-		if (headingIndices[i] <= headingIndices[i - 1]) return { ok: false, reason: "unknown_format" };
-	}
-	if (headings.size < 3) return { ok: false, reason: "unknown_format" };
-	const taskTokens = [...preamble.matchAll(/\btask_[A-Za-z0-9_]+/g)].map((match) => match[0]);
-	if (taskTokens.length === 0 || taskTokens.some((value) => !TASK_ID_RE.test(value) || value !== taskValue)) {
-		return { ok: false, reason: "identity_mismatch" };
-	}
-	const taskFlags = commandFlagValues(preamble, "task-id");
-	if (taskFlags.length === 0 || taskFlags.some((value) => value !== taskValue)) {
-		return { ok: false, reason: "identity_mismatch" };
-	}
-	const dispatchTokens = [...preamble.matchAll(/\bctx_[A-Za-z0-9_]+/g)].map((match) => match[0]);
-	if (dispatchTokens.length === 0) return { ok: false, reason: "identity_mismatch" };
-	const dispatchId = dispatchTokens[0];
-	if (!DISPATCH_ID_RE.test(dispatchId) || dispatchTokens.some((value) => value !== dispatchId)) {
-		return { ok: false, reason: "identity_mismatch" };
-	}
-	const dispatchFlags = commandFlagValues(preamble, "dispatch-id");
-	if (dispatchFlags.length === 0 || dispatchFlags.some((value) => value !== dispatchId)) {
-		return { ok: false, reason: "identity_mismatch" };
 	}
 	const fromFlags = commandFlagValues(preamble, "from");
-	const terminalFlags = commandFlagValues(preamble, "terminal");
-	const sessionTokens = [...preamble.matchAll(/orca_session_id:([^\s`'\"]+)/g)].map((match) => match[1]);
-	if (sessionTokens.some((value) => !COORDINATOR_ID_RE.test(value))) {
-		return { ok: false, reason: "identity_mismatch" };
+	const ownSessionFlags = fromFlags
+		.filter((value) => value.startsWith("orca_session_id:"))
+		.map((value) => value.slice("orca_session_id:".length));
+	const task = singleCandidate(taskValues, TASK_ID_RE);
+	const dispatch = singleCandidate(dispatchValues, DISPATCH_ID_RE);
+	const terminal = singleCandidate(terminalValues, TERM_ID_RE);
+	const coordinator = singleCandidate(coordinatorLines, COORDINATOR_ID_RE);
+	const ownSession = singleCandidate(
+		[...ownSessionLines, ...ownSessionFlags],
+		COORDINATOR_ID_RE,
+	);
+	if (!task.ok || !dispatch.ok || !terminal.ok || !coordinator.ok || !ownSession.ok) {
+		return null;
 	}
-	if (sessionTokens.some((value) => value !== coordinatorId && value !== session)) {
-		return { ok: false, reason: "identity_mismatch" };
-	}
-	const termTokens = [...preamble.matchAll(/\bterm_[A-Za-z0-9_-]+/g)].map((match) => match[0]);
-	if (session !== undefined) {
-		if (terminalCoordinator || termTokens.length > 0) return { ok: false, reason: "identity_mismatch" };
-		const fromTokens = [...preamble.matchAll(SESSION_FROM_RE)].map((match) => match[1]);
+	if (!task.value || !dispatch.value) return null;
+	if (terminalCoordinator && coordinatorLines.length > 0) return null;
+	if (!terminalCoordinator && coordinatorLines.length === 0) return null;
+	if (sessionTokens.some((value) => !COORDINATOR_ID_RE.test(value))) return null;
+	if (ownSession.value !== null) {
+		if (terminalCoordinator || terminal.value !== null) return null;
+		if (coordinator.value === null) return null;
 		if (
-			fromTokens.length === 0 ||
-			fromTokens.some((value) => value !== session) ||
-			fromFlags.some((value) => value !== `orca_session_id:${session}`)
+			sessionTokens.some(
+				(value) => value !== ownSession.value && value !== coordinator.value,
+			)
 		) {
-			return { ok: false, reason: "identity_mismatch" };
+			return null;
 		}
-		if (typeof sessionId !== "string" || sessionId.length === 0 || sessionId !== session) {
-			return { ok: false, reason: "identity_mismatch" };
+		if (typeof sessionId !== "string" || sessionId.length === 0 || sessionId !== ownSession.value) {
+			return null;
 		}
 		return {
-			ok: true,
-			identity: { taskId: taskValue, dispatchId, sessionId: session, coordinatorId },
+			taskId: task.value,
+			dispatchId: dispatch.value,
+			sessionId: ownSession.value,
+			coordinatorId: coordinator.value,
 		};
 	}
-	if (sessionTokens.some((value) => value !== coordinatorId)) {
-		return { ok: false, reason: "identity_mismatch" };
+	if (terminal.value === null) return null;
+	if (terminalCoordinator) {
+		if (sessionTokens.length > 0) return null;
+		if (typeof handle !== "string" || handle.length === 0 || handle !== terminal.value) return null;
+		return { taskId: task.value, dispatchId: dispatch.value, terminal: terminal.value };
 	}
-	if (termTokens.length === 0) return { ok: false, reason: "identity_mismatch" };
-	const terminal = termTokens[0];
-	if (!TERM_ID_RE.test(terminal) || termTokens.some((value) => value !== terminal)) {
-		return { ok: false, reason: "identity_mismatch" };
-	}
-	if (
-		fromFlags.some((value) => value !== terminal) ||
-		terminalFlags.some((value) => value !== terminal) ||
-		typeof handle !== "string" ||
-		handle.length === 0 ||
-		handle !== terminal
-	) {
-		return { ok: false, reason: "identity_mismatch" };
-	}
+	if (coordinator.value === null) return null;
+	if (sessionTokens.some((value) => value !== coordinator.value)) return null;
+	if (typeof handle !== "string" || handle.length === 0 || handle !== terminal.value) return null;
 	return {
-		ok: true,
-		identity: { taskId: taskValue, dispatchId, terminal, coordinatorId },
+		taskId: task.value,
+		dispatchId: dispatch.value,
+		terminal: terminal.value,
+		coordinatorId: coordinator.value,
 	};
 }
 
@@ -401,24 +383,29 @@ export function recognizeOrcaDispatch(
 	let suspected = false;
 	try {
 		text = typeof event?.text === "string" ? event.text : "";
-		suspected = isSuspectedOrca(text);
+		suspected = isOrcaDispatchText(text);
 		if (options.enabled === false) return passThrough(text, "disabled", suspected);
 		if (!suspected) return passThrough(text, "not_orca", false);
-		if (event.source !== "interactive") return passThrough(text, "wrong_source", true);
-		const separatorIndex = text.indexOf(TASK_SEPARATOR);
-		if (separatorIndex < 0) return passThrough(text, "missing_task_body", true);
-		const taskBody = text.slice(separatorIndex + TASK_SEPARATOR.length);
-		if (taskBody.trim() === "") return passThrough(text, "missing_task_body", true);
-		const preamble = text.slice(0, separatorIndex);
+		if (event.source === "extension") return passThrough(text, "wrong_source", true);
+		const boundary = locateTaskBoundary(text);
+		if (!boundary || boundary.taskBody.trim() === "") {
+			return passThrough(text, "missing_task_body", true);
+		}
+		const preamble = text.slice(0, text.length - boundary.boundaryText.length);
 		const handle = Object.prototype.hasOwnProperty.call(options, "handle")
 			? options.handle
 			: process.env.ORCA_TERMINAL_HANDLE;
 		const sessionId = Object.prototype.hasOwnProperty.call(options, "sessionId")
 			? options.sessionId
 			: process.env.ORCA_AGENT_SESSION_ID;
-		const parsed = parsePreamble(preamble, handle, sessionId);
-		if (!parsed.ok) return passThrough(text, parsed.reason, true);
-		return { status: "matched", text, identity: parsed.identity, taskBody };
+		const identity = extractIdentity(preamble, handle, sessionId);
+		return {
+			status: "matched",
+			text,
+			identity,
+			taskBody: boundary.taskBody,
+			boundaryText: boundary.boundaryText,
+		};
 	} catch {
 		return passThrough(text, "parse_error", suspected);
 	}
@@ -426,6 +413,7 @@ export function recognizeOrcaDispatch(
 
 export function rewriteOrcaDispatch(recognition: OrcaRecognition): string | null {
 	if (recognition.status !== "matched") return null;
+	if (recognition.identity === null) return recognition.boundaryText;
 	return buildMinimalPreamble(recognition.identity) + TASK_SEPARATOR + recognition.taskBody;
 }
 
@@ -831,23 +819,23 @@ export default function affix(pi: ExtensionAPI) {
 							},
 						);
 					let diagnosticReason: OrcaReason | undefined;
-					if (isSuspectedOrca(originalText)) {
+					const wrapped = affixPlan
+						? stripConfiguredAffixWrapper(originalText, affixPlan.prepend, affixPlan.append)
+						: null;
+					if (wrapped && isOrcaDispatchText(wrapped.core)) {
+						const recognition = analyzeText(wrapped.core);
+						if (recognition.status === "matched") {
+							const minimal = rewriteOrcaDispatch(recognition);
+							if (minimal !== null) text = wrapped.prefix + minimal + wrapped.suffix;
+						} else if (recognition.suspectedOrca) {
+							diagnosticReason = recognition.reason;
+						}
+					} else if (isOrcaDispatchText(originalText)) {
 						const recognition = analyzeText(originalText);
 						if (recognition.status === "matched") {
 							text = rewriteOrcaDispatch(recognition) ?? originalText;
 						} else if (recognition.suspectedOrca) {
 							diagnosticReason = recognition.reason;
-						}
-					} else if (affixPlan) {
-						const wrapped = stripConfiguredAffixWrapper(originalText, affixPlan.prepend, affixPlan.append);
-						if (wrapped && isSuspectedOrca(wrapped.core)) {
-							const recognition = analyzeText(wrapped.core);
-							if (recognition.status === "matched") {
-								const minimal = rewriteOrcaDispatch(recognition);
-								if (minimal !== null) text = wrapped.prefix + minimal + wrapped.suffix;
-							} else if (recognition.suspectedOrca) {
-								diagnosticReason = recognition.reason;
-							}
 						}
 					}
 					if (diagnosticReason !== undefined && orcaConfig.diagnosticFile !== undefined) {

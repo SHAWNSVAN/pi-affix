@@ -220,63 +220,108 @@ const provenance = (records) => records.filter((entry) => entry.customType === "
 	console.log("unified orca recognition tests: all pass");
 }
 
-// Three of four structural headings, missing headings, out-of-order headings, and body citations.
+// Start line alone triggers; heading union triggers without START_LINE or interactive source.
 {
 	const { preamble, body } = splitInput(fixtures.baseline);
-	const accepted = [
+	const expectedMinimal = minimalOf(
+		analyzeOrcaDispatch(
+			{ text: fixtures.baseline, source: "interactive" },
+			{ enabled: true, handle: TERM },
+		).text,
+	);
+	const withoutHeadings = preamble
+		.replace("=== CLI COMMANDS ===\n", "")
+		.replace("=== AFTER YOU SEND worker_done ===\n", "")
+		.replace("=== SUB-DISPATCH ===\n", "");
+	const firstLineOnly = `${withoutHeadings}${TASK_SEPARATOR}${body}`;
+	const firstLineResult = analyzeOrcaDispatch(
+		{ text: firstLineOnly, source: "interactive" },
+		{ enabled: true, handle: TERM },
+	);
+	assert.deepEqual(
+		[firstLineResult.status, firstLineResult.reason, firstLineResult.text],
+		["stripped", "stripped", `${expectedMinimal}${TASK_SEPARATOR}${body}`],
+	);
+
+	const preambleWithoutStart = preamble.split("\n").slice(1).join("\n")
+		.replace("=== SUB-DISPATCH ===\n", "");
+	const headingOnlyText = `${preambleWithoutStart}\n=== TASK ===\n${body}`;
+	const headingOnlyResult = analyzeOrcaDispatch(
+		{ text: headingOnlyText, source: "rpc" },
+		{ enabled: true, handle: TERM },
+	);
+	assert.deepEqual(
+		[headingOnlyResult.status, headingOnlyResult.reason, headingOnlyResult.text],
+		["stripped", "stripped", `${expectedMinimal}${TASK_SEPARATOR}${body}`],
+	);
+	assert.ok(!headingOnlyText.startsWith(START_LINE));
+
+	for (const variant of [
 		preamble.replace(/^Terminals you open.*\n/m, ""),
 		preamble.replace("=== CLI COMMANDS ===", "=== CLI COMMAND ==="),
 		preamble.replace("=== AFTER YOU SEND worker_done ===", "=== AFTER ==="),
 		preamble.replace("=== SUB-DISPATCH ===", "=== DISPATCH ==="),
 		preamble + "extra line\n",
-	];
-	for (const variant of accepted) {
-		const text = `${variant}${TASK_SEPARATOR}${body}`;
-		const result = analyzeOrcaDispatch({ text, source: "interactive" }, { enabled: true, handle: TERM });
+	]) {
+		const result = analyzeOrcaDispatch(
+			{ text: `${variant}${TASK_SEPARATOR}${body}`, source: "rpc" },
+			{ enabled: true, handle: TERM },
+		);
 		assert.equal(result.status, "stripped");
-		assert.equal(bodyOf(result.text), body);
+		assert.equal(result.text, `${expectedMinimal}${TASK_SEPARATOR}${body}`);
 	}
+
 	const twoMissing = preamble
 		.replace("=== CLI COMMANDS ===", "=== CLI COMMAND ===")
 		.replace("=== AFTER YOU SEND worker_done ===", "=== AFTER ===")
 		.replace("=== SUB-DISPATCH ===", "=== DISPATCH ===");
-	const rejected = twoMissing + TASK_SEPARATOR + body;
-	const rejectedResult = analyzeOrcaDispatch({ text: rejected, source: "interactive" }, { enabled: true, handle: TERM });
-	assert.deepEqual([rejectedResult.status, rejectedResult.reason, rejectedResult.text], ["pass_through", "unknown_format", rejected]);
 	const fakeInBody =
 		twoMissing +
 		TASK_SEPARATOR +
 		`=== CLI COMMANDS ===\n=== AFTER YOU SEND worker_done ===\n=== SUB-DISPATCH ===\n${body}`;
-	const fakeResult = analyzeOrcaDispatch({ text: fakeInBody, source: "interactive" }, { enabled: true, handle: TERM });
-	assert.deepEqual([fakeResult.status, fakeResult.reason, fakeResult.text], ["pass_through", "unknown_format", fakeInBody]);
+	const fakeBody = `=== CLI COMMANDS ===\n=== AFTER YOU SEND worker_done ===\n=== SUB-DISPATCH ===\n${body}`;
+	const fakeResult = analyzeOrcaDispatch(
+		{ text: fakeInBody, source: "interactive" },
+		{ enabled: true, handle: TERM },
+	);
+	assert.deepEqual(
+		[fakeResult.status, fakeResult.reason, bodyOf(fakeResult.text)],
+		["stripped", "stripped", fakeBody],
+	);
+
 	const outOfOrder = preamble.replace("=== CLI COMMANDS ===\n", "").replace(
 		"=== AFTER YOU SEND worker_done ===",
 		"=== AFTER YOU SEND worker_done ===\n=== CLI COMMANDS ===",
 	);
-	const orderText = `${outOfOrder}${TASK_SEPARATOR}${body}`;
-	const orderResult = analyzeOrcaDispatch({ text: orderText, source: "interactive" }, { enabled: true, handle: TERM });
-	assert.deepEqual([orderResult.status, orderResult.reason, orderResult.text], ["pass_through", "unknown_format", orderText]);
+	const orderResult = analyzeOrcaDispatch(
+		{ text: `${outOfOrder}${TASK_SEPARATOR}${body}`, source: "interactive" },
+		{ enabled: true, handle: TERM },
+	);
+	assert.equal(orderResult.status, "stripped");
+	assert.equal(orderResult.text, `${expectedMinimal}${TASK_SEPARATOR}${body}`);
 	console.log("unified structural boundary tests: all pass");
 }
 
-// Identity binding: terminal and session mismatches pass through unchanged.
+// Identity conflicts drop the preamble and keep the Task boundary; missing fields do the same.
 {
+	const baselineFallback = TASK_SEPARATOR + splitInput(fixtures.baseline).body;
 	const baselineWrong = analyzeOrcaDispatch(
 		{ text: fixtures.baseline, source: "interactive" },
 		{ enabled: true, handle: "term_00000000-0000-4000-8000-000000000000" },
 	);
 	assert.deepEqual(
 		[baselineWrong.status, baselineWrong.reason, baselineWrong.text],
-		["pass_through", "identity_mismatch", fixtures.baseline],
+		["stripped", "stripped", baselineFallback],
 	);
 	const sessionDispatch = makeSessionDispatch();
+	const sessionFallback = TASK_SEPARATOR + splitInput(sessionDispatch).body;
 	const sessionWrong = analyzeOrcaDispatch(
 		{ text: sessionDispatch, source: "interactive" },
 		{ enabled: true, sessionId: SESSION_OTHER },
 	);
 	assert.deepEqual(
 		[sessionWrong.status, sessionWrong.reason, sessionWrong.text],
-		["pass_through", "identity_mismatch", sessionDispatch],
+		["stripped", "stripped", sessionFallback],
 	);
 	const mutatedTask = fixtures.baseline.replace("task_feab8bb98afb", "task_000000000000");
 	const mutatedResult = analyzeOrcaDispatch(
@@ -285,12 +330,30 @@ const provenance = (records) => records.filter((entry) => entry.customType === "
 	);
 	assert.deepEqual(
 		[mutatedResult.status, mutatedResult.reason, mutatedResult.text],
-		["pass_through", "identity_mismatch", mutatedTask],
+		["stripped", "stripped", baselineFallback],
+	);
+
+	const missingSeparatorIdentity = `${fixtures.baseline.slice(0, fixtures.baseline.indexOf("Your task ID is:"))}${TASK_SEPARATOR}body`;
+	const missingSeparatorResult = analyzeOrcaDispatch(
+		{ text: missingSeparatorIdentity, source: "interactive" },
+		{ enabled: true, handle: TERM },
+	);
+	assert.equal(missingSeparatorResult.status, "stripped");
+	assert.equal(missingSeparatorResult.text, `${TASK_SEPARATOR}body`);
+	const headingOnlyMissing =
+		"=== CLI COMMANDS ===\n=== AFTER YOU SEND worker_done ===\n=== SUB-DISPATCH ===\n=== TASK ===\nbody";
+	const headingOnlyMissingResult = analyzeOrcaDispatch(
+		{ text: headingOnlyMissing, source: "rpc" },
+		{ enabled: true, handle: TERM },
+	);
+	assert.deepEqual(
+		[headingOnlyMissingResult.status, headingOnlyMissingResult.reason, headingOnlyMissingResult.text],
+		["stripped", "stripped", "=== TASK ===\nbody"],
 	);
 
 	scenario({ files: affixFiles({ append: SUF }), env: { session: SESSION_OTHER } }, (h) => {
 		const out = h.input(sessionDispatch);
-		assert.deepEqual(out, { action: "transform", text: `${sessionDispatch}${SUF_INS}`, images: undefined });
+		assert.deepEqual(out, { action: "transform", text: `${sessionFallback}${SUF_INS}`, images: undefined });
 		h.end(out.text);
 		assert.deepEqual(provenance(h.records), [{ customType: "pi-affix-provenance", data: { version: 1, append: SUF_INS } }]);
 	});
@@ -304,14 +367,50 @@ const provenance = (records) => records.filter((entry) => entry.customType === "
 		assert.deepEqual(provenance(h.records), [{ customType: "pi-affix-provenance", data: { version: 1, append: SUF_INS } }]);
 	});
 	scenario({ files: affixFiles({ append: SUF, enabled: false }), env: { terminal: "term_00000000-0000-4000-8000-000000000000" } }, (h) => {
-		assert.equal(h.input(fixtures.baseline), undefined);
+		assert.deepEqual(h.input(fixtures.baseline), { action: "transform", text: baselineFallback, images: undefined });
 	});
 	scenario({ files: affixFiles({ append: SUF }), env: { terminal: "term_00000000-0000-4000-8000-000000000000" } }, (h) => {
 		const out = h.input(fixtures.baseline);
-		assert.deepEqual(out, { action: "transform", text: `${fixtures.baseline}${SUF_INS}`, images: undefined });
-		assert.ok(out.text.includes("=== CLI COMMANDS ==="));
+		assert.deepEqual(out, { action: "transform", text: `${baselineFallback}${SUF_INS}`, images: undefined });
+		assert.ok(!out.text.includes("=== CLI COMMANDS ==="));
 	});
 	console.log("unified identity binding tests: all pass");
+}
+
+// Union trigger does not fire on ordinary text, separators, or a single heading; extension and enabled stay off.
+{
+	for (const text of [
+		"ordinary text",
+		`ordinary\n${TASK_SEPARATOR}body`,
+		"=== TASK ===\nbody",
+		"=== CLI COMMANDS ===\n=== TASK ===\nbody",
+	]) {
+		const result = analyzeOrcaDispatch(
+			{ text, source: "interactive" },
+			{ enabled: true, handle: TERM },
+		);
+		assert.deepEqual(
+			[result.status, result.reason, result.text],
+			["pass_through", "not_orca", text],
+		);
+	}
+	const disabled = analyzeOrcaDispatch(
+		{ text: fixtures.baseline, source: "interactive" },
+		{ enabled: false, handle: TERM },
+	);
+	assert.deepEqual(
+		[disabled.status, disabled.reason, disabled.text],
+		["pass_through", "disabled", fixtures.baseline],
+	);
+	const extension = analyzeOrcaDispatch(
+		{ text: fixtures.baseline, source: "extension" },
+		{ enabled: true, handle: TERM },
+	);
+	assert.deepEqual(
+		[extension.status, extension.reason, extension.text],
+		["pass_through", "wrong_source", fixtures.baseline],
+	);
+	console.log("unified trigger boundary tests: all pass");
 }
 
 // Images pass through the combined transform and provenance boundary unchanged.
@@ -461,13 +560,13 @@ const provenance = (records) => records.filter((entry) => entry.customType === "
 			env: { session: SESSION_ID },
 		},
 		(h) => {
-			const bad = sessionDispatch.replace(SESSION_ID, SESSION_OTHER);
+			const bad = `${START_LINE}\nYour task ID is: task_1234567890ab\nno task boundary`;
 			assert.equal(h.input(bad), undefined);
 			assert.ok(existsSync(join(h.dir, "diag.jsonl")));
 			const line = readFileSync(join(h.dir, "diag.jsonl"), "utf8").trim();
 			const payload = JSON.parse(line);
-			assert.equal(payload.reason, "identity_mismatch");
-			assert.ok(!line.includes(splitInput(bad).body.trim().slice(0, 12)));
+			assert.equal(payload.reason, "missing_task_body");
+			assert.ok(!line.includes("no task boundary"));
 		},
 	);
 	console.log("unified composition and switch tests: all pass");
