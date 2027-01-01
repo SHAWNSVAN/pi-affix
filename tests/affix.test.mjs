@@ -1,5 +1,5 @@
 import assert from "node:assert";
-import { mkdtempSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -160,6 +160,106 @@ await cmdHandler("clear append", { ui: { notify: (m) => notes.push(m) } });
 r = handler({ text: "go", source: "interactive" }, ctx("deepseek-v4.1-flash"));
 assert.equal(r, undefined);
 console.log("affix set/clear tests: all pass");
+
+// Save transaction: only missing config initializes; bad JSON, same-file target, and mid-save failures leave both files untouched.
+const freshAgentDir = () => {
+	const next = mkdtempSync(join(tmpdir(), "affix-save-"));
+	process.env.PI_CODING_AGENT_DIR = next;
+	return next;
+};
+const runCommand = async (command, saveDir) => {
+	const messages = [];
+	await cmdHandler(command, { ui: { notify: (message, level) => messages.push({ message, level }) } });
+	return messages;
+};
+try {
+	// Bad JSON is preserved, including an existing content file.
+	{
+		const saveDir = freshAgentDir();
+		const broken = "{ not json";
+		writeFileSync(join(saveDir, "affix.json"), broken);
+		writeFileSync(join(saveDir, "affix-append.md"), "OLD");
+		const warnings = await runCommand("set append NEW", saveDir);
+		assert.match(warnings[0].message, /affix save failed/);
+		assert.equal(readFileSync(join(saveDir, "affix.json"), "utf8"), broken);
+		assert.equal(readFileSync(join(saveDir, "affix-append.md"), "utf8"), "OLD");
+	}
+
+	// A content target that resolves to affix.json is rejected before any write.
+	{
+		const saveDir = freshAgentDir();
+		const config = JSON.stringify({ enabled: true, appendFile: "affix.json", models: [], subagents: false });
+		writeFileSync(join(saveDir, "affix.json"), config);
+		const warnings = await runCommand("set append NEW", saveDir);
+		assert.match(warnings[0].message, /affix save failed/);
+		assert.equal(readFileSync(join(saveDir, "affix.json"), "utf8"), config);
+		assert.equal(existsSync(join(saveDir, "affix-append.md")), false);
+	}
+
+	// Second write failure rolls back the first file, restoring both existing files or removing a new one.
+	{
+		const saveDir = freshAgentDir();
+		const configPath = join(saveDir, "affix.json");
+		const contentPath = join(saveDir, "content.md");
+		const config = JSON.stringify({ enabled: true, appendFile: "content.md", models: ["m"], subagents: false });
+		writeFileSync(configPath, config);
+		writeFileSync(contentPath, "OLD");
+		chmodSync(configPath, 0o444);
+		try {
+			const warnings = await runCommand("set append NEW", saveDir);
+			assert.match(warnings[0].message, /affix save failed/);
+			assert.equal(readFileSync(contentPath, "utf8"), "OLD");
+			assert.equal(readFileSync(configPath, "utf8"), config);
+			assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), JSON.parse(config));
+		} finally {
+			chmodSync(configPath, 0o644);
+		}
+	}
+	{
+		const saveDir = freshAgentDir();
+		const configPath = join(saveDir, "affix.json");
+		const contentPath = join(saveDir, "affix-append.md");
+		const config = JSON.stringify({ enabled: true, appendFile: "affix-append.md", models: [], subagents: false });
+		writeFileSync(configPath, config);
+		chmodSync(configPath, 0o444);
+		try {
+			const warnings = await runCommand("set append NEW", saveDir);
+			assert.match(warnings[0].message, /affix save failed/);
+			assert.equal(existsSync(contentPath), false);
+			assert.equal(readFileSync(configPath, "utf8"), config);
+		} finally {
+			chmodSync(configPath, 0o644);
+		}
+	}
+
+	// Normal save: missing config is initialized and existing entries are preserved.
+	{
+		const saveDir = freshAgentDir();
+		const messages = await runCommand("set append NEW", saveDir);
+		assert.match(messages[0].message, /saved/);
+		assert.equal(readFileSync(join(saveDir, "affix-append.md"), "utf8"), "NEW\n");
+		assert.deepEqual(JSON.parse(readFileSync(join(saveDir, "affix.json"), "utf8")), {
+			enabled: false,
+			appendFile: "affix-append.md",
+			models: [],
+		});
+	}
+	{
+		const saveDir = freshAgentDir();
+		writeFileSync(join(saveDir, "affix.json"), JSON.stringify({
+			enabled: true, appendFile: "custom.md", models: ["deepseek"], subagents: true, extra: "keep",
+		}));
+		const messages = await runCommand("set append UPDATED", saveDir);
+		assert.match(messages[0].message, /saved/);
+		assert.equal(readFileSync(join(saveDir, "custom.md"), "utf8"), "UPDATED\n");
+		assert.deepEqual(JSON.parse(readFileSync(join(saveDir, "affix.json"), "utf8")), {
+			enabled: true, appendFile: "custom.md", models: ["deepseek"], subagents: true, extra: "keep",
+		});
+	}
+} finally {
+	process.env.PI_CODING_AGENT_DIR = dir;
+}
+console.log("affix save transaction tests: all pass");
 
 // Orca receipt notices pass through verbatim; no affix is added around them.
 writeText("notice-pre.md", "PRE");

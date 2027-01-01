@@ -1,6 +1,6 @@
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 /**
@@ -590,6 +590,55 @@ function parseRule(value: unknown): Rule | undefined {
 	};
 }
 
+function isMissingFile(error: unknown): boolean {
+	return (error as { code?: string } | undefined)?.code === "ENOENT";
+}
+
+function readConfigForSave(configPath: string): Record<string, unknown> {
+	let text: string;
+	try {
+		text = readFileSync(configPath, "utf8");
+	} catch (error) {
+		if (isMissingFile(error)) return {};
+		throw error;
+	}
+	const raw = JSON.parse(text) as unknown;
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid affix config");
+	return raw as Record<string, unknown>;
+}
+
+type FileSnapshot = { existed: false } | { existed: true; data: Buffer };
+
+function snapshotFile(path: string): FileSnapshot {
+	try {
+		return { existed: true, data: readFileSync(path) };
+	} catch (error) {
+		if (isMissingFile(error)) return { existed: false };
+		throw error;
+	}
+}
+
+function restoreFile(path: string, snapshot: FileSnapshot): void {
+	if (!snapshot.existed) {
+		try {
+			unlinkSync(path);
+		} catch (error) {
+			if (!isMissingFile(error)) throw error;
+		}
+		return;
+	}
+	writeFileSync(path, snapshot.data);
+}
+
+function sameFile(a: string, b: string): boolean {
+	if (resolve(a) === resolve(b)) return true;
+	try {
+		return realpathSync(a) === realpathSync(b);
+	} catch {
+		return false;
+	}
+}
+
 function loadConfig(): Config {
 	const raw = JSON.parse(readFileSync(join(agentDir(), "affix.json"), "utf8")) as unknown;
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid affix config");
@@ -752,22 +801,50 @@ export default function affix(pi: ExtensionAPI) {
 				try {
 					const dir = agentDir();
 					mkdirSync(dir, { recursive: true });
-					let raw: Record<string, unknown> = {};
-					try { raw = JSON.parse(readFileSync(join(dir, "affix.json"), "utf8")); } catch {}
+					const configPath = join(dir, "affix.json");
+					const raw = readConfigForSave(configPath);
 					const part = cmd.split(" ")[1];
 					const fileKey = part === "append" ? "appendFile" : "prependFile";
 					const configured = typeof raw[fileKey] === "string" ? (raw[fileKey] as string) : "";
 					const fileName = configured && !configured.includes("..") && !configured.includes("/") && !configured.includes("\\") ? configured : `affix-${part}.md`;
+					const contentPath = join(dir, fileName);
+					if (sameFile(contentPath, configPath)) {
+						ctx.ui.notify(`affix save failed: ${fileKey} refers to affix.json`, "warning");
+						return;
+					}
 					const text = cmd.startsWith("clear") ? "" : trimmed.replace(/^set (append|prepend)\s*/i, "");
 					if (Buffer.byteLength(text) > MAX_BYTES) {
 						ctx.ui.notify(`affix ${part} too long (max ${MAX_BYTES}B), not saved`, "warning");
 						return;
 					}
-					writeFileSync(join(dir, fileName), text ? `${text}\n` : "");
-					if (typeof raw.enabled !== "boolean") raw.enabled = false; // saving text never enables it
-					raw[fileKey] = fileName;
-					if (!Array.isArray(raw.models)) raw.models = [];
-					writeFileSync(join(dir, "affix.json"), JSON.stringify(raw, null, 2) + "\n");
+					const contentBefore = snapshotFile(contentPath);
+					const configBefore = snapshotFile(configPath);
+					let contentTouched = false;
+					let configTouched = false;
+					try {
+						contentTouched = true;
+						writeFileSync(contentPath, text ? `${text}\n` : "");
+						if (typeof raw.enabled !== "boolean") raw.enabled = false; // saving text never enables it
+						raw[fileKey] = fileName;
+						if (!Array.isArray(raw.models)) raw.models = [];
+						configTouched = true;
+						writeFileSync(configPath, JSON.stringify(raw, null, 2) + "\n");
+					} catch (error) {
+						const rollbackErrors: string[] = [];
+						for (const [path, snapshot, touched] of [
+							[contentPath, contentBefore, contentTouched],
+							[configPath, configBefore, configTouched],
+						] as const) {
+							if (!touched) continue;
+							try {
+								restoreFile(path, snapshot);
+							} catch (rollbackError) {
+								rollbackErrors.push(rollbackError instanceof Error ? rollbackError.message : String(rollbackError));
+							}
+						}
+						const detail = error instanceof Error ? error.message : String(error);
+						throw new Error(rollbackErrors.length ? `${detail}; rollback failed: ${rollbackErrors.join("; ")}` : detail);
+					}
 					ctx.ui.notify(text ? `affix ${part} saved (${text.length} chars); use /affix on in a conversation to enable it there` : `affix ${part} cleared`, "info");
 				} catch (e) {
 					ctx.ui.notify(`affix save failed: ${e instanceof Error ? e.message : e}`, "warning");
