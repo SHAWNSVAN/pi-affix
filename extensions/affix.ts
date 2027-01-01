@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -630,8 +630,20 @@ function restoreFile(path: string, snapshot: FileSnapshot): void {
 	writeFileSync(path, snapshot.data);
 }
 
+function fileIdentity(path: string): string | undefined {
+	try {
+		const stat = statSync(path, { bigint: true });
+		return `${stat.dev}:${stat.ino}`;
+	} catch {
+		return undefined;
+	}
+}
+
 function sameFile(a: string, b: string): boolean {
 	if (resolve(a) === resolve(b)) return true;
+	const aIdentity = fileIdentity(a);
+	const bIdentity = fileIdentity(b);
+	if (aIdentity !== undefined && aIdentity === bIdentity) return true;
 	try {
 		return realpathSync(a) === realpathSync(b);
 	} catch {

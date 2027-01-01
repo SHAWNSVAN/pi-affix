@@ -1,5 +1,5 @@
 import assert from "node:assert";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -194,6 +194,21 @@ try {
 		assert.match(warnings[0].message, /affix save failed/);
 		assert.equal(readFileSync(join(saveDir, "affix.json"), "utf8"), config);
 		assert.equal(existsSync(join(saveDir, "affix-append.md")), false);
+	}
+
+	// A hardlink alias of affix.json has a different path but the same file identity, so it is rejected before any write.
+	{
+		const saveDir = freshAgentDir();
+		const configPath = join(saveDir, "affix.json");
+		const contentPath = join(saveDir, "content.md");
+		const config = JSON.stringify({ enabled: true, appendFile: "content.md", models: ["m"], subagents: false });
+		writeFileSync(configPath, config);
+		linkSync(configPath, contentPath);
+		assert.equal(statSync(configPath).ino, statSync(contentPath).ino);
+		const warnings = await runCommand("set append sample", saveDir);
+		assert.match(warnings[0].message, /affix save failed/);
+		assert.equal(readFileSync(configPath, "utf8"), config);
+		assert.equal(readFileSync(contentPath, "utf8"), config);
 	}
 
 	// Second write failure rolls back the first file, restoring both existing files or removing a new one.
